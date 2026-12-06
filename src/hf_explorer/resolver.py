@@ -65,6 +65,7 @@ PRESETS: dict[str, dict[str, Any]] = {
             "rms_norm_eps": 1e-5,
             "rope_theta": 500000.0,
             "tie_word_embeddings": False,
+            "dtype": "bfloat16",
         },
     },
     "gemma3-12b": {
@@ -87,15 +88,16 @@ PRESETS: dict[str, dict[str, Any]] = {
             "head_dim": 256,
             "sliding_window": 1024,
             "tie_word_embeddings": True,
+            "dtype": "bfloat16",
         },
     },
     "deepseek-v3": {
         "display_name": "DeepSeek-V3 671B (MLA + 256-Expert MoE)",
         "family": "deepseek_v3",
         "archetype": "causal_lm",
-        "description": "61-layer architecture with Multi-Head Latent Attention (MLA), 3 dense starter layers, and 58 sparse MoE layers (256 experts top-8 + shared).",
+        "description": "61-layer architecture with Multi-Head Latent Attention (MLA), 3 dense starter layers, 58 sparse MoE layers (256 experts top-8 + shared), and blockwise FP8 weights.",
         "approx_params": "671B (37B active)",
-        "highlights": ["MLA Latent Attn", "3 Dense + 58 MoE", "256E Top-8", "Shared Expert"],
+        "highlights": ["MLA Latent Attn", "3 Dense + 58 MoE", "256E Top-8", "FP8 128×128"],
         "hub_repo": "deepseek-ai/DeepSeek-V3",
         "config_class": "DeepseekV3Config",
         "model_class": "DeepseekV3ForCausalLM",
@@ -117,6 +119,13 @@ PRESETS: dict[str, dict[str, Any]] = {
             "n_shared_experts": 1,
             "num_experts_per_tok": 8,
             "tie_word_embeddings": False,
+            "dtype": "bfloat16",
+            "quantization_config": {
+                "quant_method": "fp8",
+                "fmt": "e4m3",
+                "weight_block_size": [128, 128],
+                "modules_to_not_convert": ["embed_tokens", "lm_head", "gate"],
+            },
         },
     },
     "modernbert-base": {
@@ -136,6 +145,7 @@ PRESETS: dict[str, dict[str, Any]] = {
             "num_hidden_layers": 22,
             "num_attention_heads": 12,
             "tie_word_embeddings": True,
+            "dtype": "bfloat16",
         },
     },
     "t5-base": {
@@ -157,6 +167,7 @@ PRESETS: dict[str, dict[str, Any]] = {
             "num_decoder_layers": 12,
             "num_heads": 12,
             "tie_word_embeddings": True,
+            "dtype": "float32",
         },
     },
     "qwen3-30b-a3b": {
@@ -182,6 +193,7 @@ PRESETS: dict[str, dict[str, Any]] = {
             "num_experts_per_tok": 8,
             "decoder_sparse_step": 1,
             "tie_word_embeddings": False,
+            "dtype": "bfloat16",
         },
     },
     "ergo": {
@@ -208,6 +220,7 @@ PRESETS: dict[str, dict[str, Any]] = {
             "num_experts_per_tok": 8,
             "sliding_window": 512,
             "tie_word_embeddings": False,
+            "dtype": "bfloat16",
         },
     },
     "qwen4-35b-a3b": {
@@ -232,6 +245,7 @@ PRESETS: dict[str, dict[str, Any]] = {
             "moe_intermediate_size": 512,
             "shared_expert_intermediate_size": 512,
             "tie_word_embeddings": False,
+            "dtype": "bfloat16",
         },
     },
 }
@@ -273,6 +287,40 @@ def _detect_archetype(config: Any, model: torch.nn.Module) -> str:
     if "vision" in cls_name or "vit" in cls_name or "siglip" in cls_name or "clip" in cls_name:
         return "vision"
     return "causal_lm"
+
+
+def extract_config_dtype(config: Any) -> tuple[torch.dtype | None, str | None]:
+    """Return (torch_dtype, canonical_str) declared in config.dtype / config.torch_dtype."""
+    text_cfg = getattr(config, "text_config", None)
+    raw = (
+        getattr(config, "dtype", None)
+        or getattr(config, "torch_dtype", None)
+        or (getattr(text_cfg, "dtype", None) if text_cfg is not None else None)
+        or (getattr(text_cfg, "torch_dtype", None) if text_cfg is not None else None)
+    )
+    if raw is None:
+        return None, None
+    if isinstance(raw, torch.dtype):
+        return raw, str(raw).replace("torch.", "")
+    s = str(raw).replace("torch.", "").strip().lower()
+    mapping = {
+        "bfloat16": (torch.bfloat16, "bfloat16"),
+        "bf16": (torch.bfloat16, "bfloat16"),
+        "float16": (torch.float16, "float16"),
+        "fp16": (torch.float16, "float16"),
+        "float32": (torch.float32, "float32"),
+        "fp32": (torch.float32, "float32"),
+    }
+    return mapping.get(s, (None, None))
+
+
+def _apply_config_dtype(model: torch.nn.Module, config: Any) -> None:
+    tdtype, _ = extract_config_dtype(config)
+    if tdtype is not None and tdtype in (torch.bfloat16, torch.float16, torch.float32):
+        try:
+            model.to(dtype=tdtype)
+        except Exception:
+            pass
 
 
 def _instantiate_meta_model_from_config(config: Any, preferred_arch: str | None = None) -> torch.nn.Module:
@@ -346,8 +394,14 @@ def resolve_model(
             pass
         with torch.device("meta"):
             model = model_cls(cfg)
+        _apply_config_dtype(model, cfg)
         model.eval()
+        quant_cfg = getattr(cfg, "quantization_config", None)
+        if hasattr(quant_cfg, "to_dict"):
+            quant_cfg = quant_cfg.to_dict()
         ckpt_meta = CheckpointMetadata()
+        if isinstance(quant_cfg, dict):
+            ckpt_meta.summary.quantization = quant_cfg
         return ResolvedModel(
             model_id=target,
             display_name=spec["display_name"],
@@ -365,8 +419,11 @@ def resolve_model(
         local_dir = local_path.parent if local_path.is_file() else local_path
         cfg = AutoConfig.from_pretrained(str(local_dir), trust_remote_code=True)
         model = _instantiate_meta_model_from_config(cfg)
+        _apply_config_dtype(model, cfg)
         model.eval()
         quant_cfg = getattr(cfg, "quantization_config", None)
+        if hasattr(quant_cfg, "to_dict"):
+            quant_cfg = quant_cfg.to_dict()
         ckpt_meta = (
             load_local_checkpoint_metadata(local_dir, quantization=quant_cfg)
             if fetch_safetensors_meta
@@ -386,6 +443,7 @@ def resolve_model(
     # 3. Hugging Face Hub repo_id (config.json + auto trust_remote_code + safetensors headers only!)
     cfg = AutoConfig.from_pretrained(target, revision=revision, trust_remote_code=True)
     model = _instantiate_meta_model_from_config(cfg)
+    _apply_config_dtype(model, cfg)
     model.eval()
     quant_cfg = getattr(cfg, "quantization_config", None)
     if hasattr(quant_cfg, "to_dict"):

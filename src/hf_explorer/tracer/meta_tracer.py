@@ -1,13 +1,14 @@
 """Zero-RAM meta-device tracer using nn.Module hooks + TorchFunctionMode.
 
-Captures exact hierarchical module executions, primitive tensor ops, dataflow edges
-(including residuals & multi-input branches), tensor shapes/dtypes, and live
-Hugging Face `modeling_*.py` callsite lines — with synthetic proxies for
+Captures exact hierarchical module executions, named forward arguments, primitive tensor
+ops (with full tensor+parameter arg shapes for exact FLOPs/GEMM analysis), dataflow edges,
+tensor shapes/dtypes, and multi-file Hugging Face call stacks — with synthetic proxies for
 data-dependent MoE routing ops (`.nonzero()`, `torch.where()`, `.item()`).
 """
 
 from __future__ import annotations
 
+import inspect
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -16,6 +17,13 @@ from torch.overrides import TorchFunctionMode
 
 from ..schema import SourceRef, TensorSpec
 from .source_mapper import SourceMapper
+
+
+@dataclass
+class ParamInputSpec:
+    name: str
+    shape: list[int]
+    dtype: str
 
 
 @dataclass
@@ -29,6 +37,8 @@ class TracedModuleEvent:
     outputs: list[TensorSpec] = field(default_factory=list)
     input_tensor_ids: list[str] = field(default_factory=list)
     output_tensor_ids: list[str] = field(default_factory=list)
+    input_arg_names: list[str | None] = field(default_factory=list)
+    output_arg_names: list[str | None] = field(default_factory=list)
     source_refs: list[SourceRef] = field(default_factory=list)
     order: int = 0
 
@@ -42,9 +52,15 @@ class TracedOpEvent:
     outputs: list[TensorSpec] = field(default_factory=list)
     input_tensor_ids: list[str] = field(default_factory=list)
     output_tensor_ids: list[str] = field(default_factory=list)
+    param_inputs: list[ParamInputSpec] = field(default_factory=list)
+    all_in_shapes: list[tuple[list[int], str]] = field(default_factory=list)
     op_attrs: dict[str, Any] = field(default_factory=dict)
-    source_ref: SourceRef | None = None
+    source_refs: list[SourceRef] = field(default_factory=list)
     order: int = 0
+
+    @property
+    def source_ref(self) -> SourceRef | None:
+        return self.source_refs[0] if self.source_refs else None
 
 
 @dataclass
@@ -74,7 +90,6 @@ def _extract_tensors(obj: Any, prefix: str = "") -> list[tuple[str, torch.Tensor
             key = f"{prefix}.{k}" if prefix else str(k)
             out.extend(_extract_tensors(v, key))
     elif hasattr(obj, "to_tuple") and callable(getattr(obj, "to_tuple")):
-        # HF ModelOutput subclasses (BaseModelOutputWithPast, CausalLMOutputWithPast, etc.)
         if hasattr(obj, "items"):
             for k, v in obj.items():
                 key = f"{prefix}.{k}" if prefix else str(k)
@@ -87,7 +102,6 @@ def _func_name(func: Any) -> str:
     if not name:
         name = str(func)
     qual = getattr(func, "__qualname__", name)
-    # Normalize common names: Tensor.matmul -> matmul, linear -> linear
     if "." in qual:
         qual = qual.split(".")[-1]
     return qual.strip("_") or name
@@ -117,7 +131,6 @@ def _move_cpu_tensors_to_meta(obj: Any) -> Any:
     return obj
 
 
-# Ops whose results we should NEVER try to track as graph nodes (introspection/meta queries)
 _IGNORED_OPS = {
     "__repr__",
     "__str__",
@@ -152,22 +165,27 @@ class _MetaTraceMode(TorchFunctionMode):
         trace: RawTrace,
         source_mapper: SourceMapper,
         module_stack: list[TracedModuleEvent],
-        param_ids: set[int],
-        max_ops: int = 25000,
+        param_id_to_name: dict[int, str],
+        max_ops: int = 35000,
     ) -> None:
         super().__init__()
         self.trace = trace
         self.source_mapper = source_mapper
         self.module_stack = module_stack
-        self.param_ids = param_ids
+        self.param_id_to_name = param_id_to_name
         self.max_ops = max_ops
         self._counter = 0
         self._tensor_id_map: dict[int, str] = {}
-        self._keepalive: list[torch.Tensor] = []  # Prevents GC id() reuse during trace
+        self._keepalive: list[torch.Tensor] = []
         self._tensor_seq = 0
         self._in_hook = False
 
-    def register_tensor(self, t: torch.Tensor, name: str | None = None, producer_id: str | None = None) -> TensorSpec:
+    def register_tensor(
+        self,
+        t: torch.Tensor,
+        name: str | None = None,
+        producer_id: str | None = None,
+    ) -> TensorSpec:
         oid = id(t)
         if oid not in self._tensor_id_map:
             self._tensor_seq += 1
@@ -186,6 +204,8 @@ class _MetaTraceMode(TorchFunctionMode):
             return spec
         tid = self._tensor_id_map[oid]
         spec = self.trace.tensor_specs[tid]
+        if name and not spec.name:
+            spec.name = name
         if producer_id and tid not in self.trace.tensor_producers:
             self.trace.tensor_producers[tid] = producer_id
         return spec
@@ -200,14 +220,13 @@ class _MetaTraceMode(TorchFunctionMode):
                 attrs[k] = v
             elif isinstance(v, (list, tuple)) and len(v) <= 8 and all(isinstance(x, (int, float, bool)) for x in v):
                 attrs[k] = list(v)
-        # Capture scalar args for common ops (transpose dims, chunk, softmax dim, scale, etc.)
         scalars = []
-        for a in args[1:]:
+        for a in args:
             if isinstance(a, (int, float, bool, str)):
                 scalars.append(a)
             elif isinstance(a, (list, tuple)) and len(a) <= 6 and all(isinstance(x, int) for x in a):
                 scalars.append(list(a))
-        if scalars and len(scalars) <= 4:
+        if scalars and len(scalars) <= 5:
             attrs["args"] = scalars
         return attrs
 
@@ -219,15 +238,12 @@ class _MetaTraceMode(TorchFunctionMode):
         raw_name = getattr(func, "__name__", "")
         op_name = _func_name(func)
 
-        # Pass through pure metadata/property queries immediately
         if raw_name in _IGNORED_OPS or op_name in _IGNORED_OPS:
             return func(*args, **kwargs)
 
-        # --- Synthetic proxies for data-dependent ops on meta tensors ---
         has_meta = _contains_meta_tensor(args) or _contains_meta_tensor(kwargs)
 
         if has_meta:
-            # 1. nonzero() (e.g., MoE expert_hit = (expert_mask.sum(...) > 0).nonzero())
             if raw_name == "nonzero" or func is torch.nonzero:
                 inp = args[0]
                 as_tuple = bool(kwargs.get("as_tuple", False))
@@ -236,13 +252,11 @@ class _MetaTraceMode(TorchFunctionMode):
                     return tuple(torch.zeros((1,), dtype=torch.long, device="cpu") for _ in range(ndim))
                 return torch.zeros((1, ndim), dtype=torch.long, device="cpu")
 
-            # 2. single-arg torch.where(condition) -> tuple of 1D index tensors
             if func is torch.where and len(args) == 1 and "input" not in kwargs and "x" not in kwargs:
                 inp = args[0]
                 ndim = max(1, inp.ndim) if isinstance(inp, torch.Tensor) else 1
                 return tuple(torch.zeros((1,), dtype=torch.long, device="cpu") for _ in range(ndim))
 
-            # 3. scalar extractions: item(), tolist(), __bool__()
             if raw_name == "item":
                 return 0
             if raw_name == "tolist":
@@ -250,12 +264,9 @@ class _MetaTraceMode(TorchFunctionMode):
                 if isinstance(inp, torch.Tensor) and inp.ndim == 0:
                     return 0
                 return [0]
-            if raw_name in ("__bool__", "bool"):
-                # Don't intercept Tensor.bool() dtype cast! Only Python truthiness __bool__
-                if raw_name == "__bool__":
-                    return False
+            if raw_name == "__bool__":
+                return False
 
-            # 4. torch.unique on meta tensor
             if func is torch.unique or raw_name == "unique":
                 res = torch.zeros((1,), dtype=torch.long, device="meta")
                 ret_inv = kwargs.get("return_inverse", False)
@@ -269,19 +280,16 @@ class _MetaTraceMode(TorchFunctionMode):
                     return tuple(parts)
                 return res
 
-            # 5. torch.bincount on meta tensor
             if func is torch.bincount or raw_name == "bincount":
                 minlength = int(kwargs.get("minlength", 1) or 1)
                 return torch.empty((minlength,), dtype=torch.long, device="meta")
 
-            # 6. Handle torch.Tensor.cpu() / .numpy() on meta tensors gracefully
             if raw_name == "cpu":
                 inp = args[0]
                 if isinstance(inp, torch.Tensor) and inp.numel() <= 1024:
                     return torch.zeros(inp.shape, dtype=inp.dtype, device="cpu")
                 return inp
 
-        # Execute the real PyTorch op; if mixed cpu/meta device error occurs, bridge CPU tensors to meta
         try:
             out = func(*args, **kwargs)
         except (RuntimeError, NotImplementedError) as exc:
@@ -298,7 +306,6 @@ class _MetaTraceMode(TorchFunctionMode):
                     m_kwargs = _move_cpu_tensors_to_meta(kwargs)
                     out = func(*m_args, **m_kwargs)
                 except Exception:
-                    # Handle boolean mask indexing `x[mask]` where mask is bool meta tensor -> dynamic dim
                     if raw_name == "__getitem__" and len(args) >= 2 and isinstance(args[0], torch.Tensor):
                         base_t = args[0]
                         out = torch.empty((1,) + tuple(base_t.shape[1:]), dtype=base_t.dtype, device="meta")
@@ -307,16 +314,30 @@ class _MetaTraceMode(TorchFunctionMode):
             else:
                 raise
 
-        # Record op event if it involves at least one tensor output & we're under cap
         if self._counter >= self.max_ops:
             return out
 
         out_tensors = _extract_tensors(out)
+        is_setitem = raw_name == "__setitem__" and len(args) >= 3 and isinstance(args[0], torch.Tensor)
         if not out_tensors:
-            return out
+            if is_setitem:
+                val_tensors = _extract_tensors(args[2])
+                if not val_tensors:
+                    return out
+                out_tensors = [("dst", args[0])]
+            else:
+                return out
 
-        # Ignore pure parameter/buffer lookups if no activation tensor is involved and no module context
         in_tensors = _extract_tensors(args) + _extract_tensors(kwargs)
+
+        # Elide pure eval-mode identity pass-through ops (e.g. dropout(training=False),
+        # no-op contiguous(), no-op to(same_dtype)) that return the exact same tensor object
+        # without in-place mutation. Prevents phantom hanging nodes!
+        is_inplace = is_setitem or (raw_name.endswith("_") and not (raw_name.startswith("__") and raw_name.endswith("__")))
+        if not is_inplace and in_tensors:
+            in_oids = {id(t) for _, t in in_tensors}
+            if all(id(t) in in_oids for _, t in out_tensors):
+                return out
 
         self._in_hook = True
         try:
@@ -326,8 +347,15 @@ class _MetaTraceMode(TorchFunctionMode):
 
             in_specs: list[TensorSpec] = []
             in_ids: list[str] = []
+            param_inputs: list[ParamInputSpec] = []
+            all_in_shapes: list[tuple[list[int], str]] = []
             for _, t in in_tensors:
-                if id(t) in self.param_ids:
+                all_in_shapes.append((list(t.shape), _dtype_str(t.dtype)))
+                pname = self.param_id_to_name.get(id(t))
+                if pname is not None:
+                    param_inputs.append(
+                        ParamInputSpec(name=pname, shape=list(t.shape), dtype=_dtype_str(t.dtype))
+                    )
                     continue
                 sp = self.lookup_tensor_spec(t)
                 in_specs.append(sp)
@@ -336,13 +364,14 @@ class _MetaTraceMode(TorchFunctionMode):
             out_specs: list[TensorSpec] = []
             out_ids: list[str] = []
             for _, t in out_tensors:
-                # Only set producer if this tensor doesn't already have one (avoids no-op
-                # identity ops like contiguous()/to() overwriting an earlier module's output!)
                 sp = self.register_tensor(t, producer_id=ev_id)
+                if is_inplace:
+                    # Update producer to the latest in-place write (e.g. core_attn_out[:,:,i] = ..., index_add_)
+                    self.trace.tensor_producers[sp.tensor_id] = ev_id
                 out_specs.append(sp)
                 out_ids.append(sp.tensor_id)
 
-            src_ref = self.source_mapper.capture_callsite_ref(role="op")
+            src_refs = self.source_mapper.capture_callsite_refs(role="op")
             self.trace.ops.append(
                 TracedOpEvent(
                     event_id=ev_id,
@@ -352,8 +381,10 @@ class _MetaTraceMode(TorchFunctionMode):
                     outputs=out_specs,
                     input_tensor_ids=in_ids,
                     output_tensor_ids=out_ids,
+                    param_inputs=param_inputs,
+                    all_in_shapes=all_in_shapes,
                     op_attrs=self._safe_op_attrs(func, args, kwargs),
-                    source_ref=src_ref,
+                    source_refs=src_refs,
                     order=self._counter,
                 )
             )
@@ -361,6 +392,32 @@ class _MetaTraceMode(TorchFunctionMode):
             self._in_hook = False
 
         return out
+
+
+def _bind_named_inputs(
+    mod: torch.nn.Module,
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+    sig_cache: dict[type, inspect.Signature | None],
+) -> list[tuple[str, torch.Tensor]]:
+    """Bind positional & keyword arguments of `mod.forward` to recover authentic parameter names."""
+    cls = type(mod)
+    if cls not in sig_cache:
+        try:
+            sig_cache[cls] = inspect.signature(mod.forward)
+        except Exception:
+            sig_cache[cls] = None
+    sig = sig_cache[cls]
+    if sig is not None:
+        try:
+            bound = sig.bind_partial(*args, **kwargs)
+            out: list[tuple[str, torch.Tensor]] = []
+            for param_name, val in bound.arguments.items():
+                out.extend(_extract_tensors(val, param_name))
+            return out
+        except Exception:
+            pass
+    return _extract_tensors(args) + _extract_tensors(kwargs)
 
 
 def run_meta_trace(
@@ -371,18 +428,17 @@ def run_meta_trace(
     """Execute `model(**inputs)` on meta device under hooks + TorchFunctionMode."""
     trace = RawTrace()
     module_stack: list[TracedModuleEvent] = []
-    param_ids: set[int] = {id(p) for p in model.parameters()} | {id(b) for b in model.buffers()}
+    param_id_to_name: dict[int, str] = {}
+    for pname, p in model.named_parameters(remove_duplicate=False):
+        param_id_to_name.setdefault(id(p), pname)
+    for bname, b in model.named_buffers(remove_duplicate=False):
+        param_id_to_name.setdefault(id(b), bname)
 
-    # Map module object -> canonical dotted path
-    mod_to_path: dict[int, str] = {}
-    for name, mod in model.named_modules():
-        mod_to_path[id(mod)] = name or "root"
-
-    mode = _MetaTraceMode(trace, source_mapper, module_stack, param_ids)
+    mode = _MetaTraceMode(trace, source_mapper, module_stack, param_id_to_name)
     call_counts: dict[str, int] = {}
     order_seq = [0]
+    sig_cache: dict[type, inspect.Signature | None] = {}
 
-    # Register root input tensors
     for k, v in inputs.items():
         for sub_name, t in _extract_tensors(v, k):
             sp = mode.register_tensor(t, name=sub_name, producer_id=f"input.{k}")
@@ -400,20 +456,26 @@ def run_meta_trace(
                 parent_id = module_stack[-1].event_id if module_stack else None
                 order_seq[0] += 1
 
-                in_tensors = _extract_tensors(args) + _extract_tensors(kwargs)
+                named_in = _bind_named_inputs(mod, args, kwargs, sig_cache)
                 in_specs: list[TensorSpec] = []
                 in_ids: list[str] = []
-                for _, t in in_tensors:
-                    if id(t) in param_ids:
+                in_arg_names: list[str | None] = []
+                for arg_name, t in named_in:
+                    if id(t) in param_id_to_name:
                         continue
-                    sp = mode.lookup_tensor_spec(t)
+                    sp = mode.lookup_tensor_spec(t, name=arg_name or None)
                     in_specs.append(sp)
                     in_ids.append(sp.tensor_id)
+                    in_arg_names.append(arg_name or None)
 
                 refs = source_mapper.get_module_refs(mod)
-                call_ref = source_mapper.capture_callsite_ref(role="call")
-                if call_ref is not None:
-                    refs.append(call_ref)
+                call_refs = source_mapper.capture_callsite_refs(role="call")
+                seen_ref_keys = {(r.file, r.start_line, r.end_line, r.role) for r in refs}
+                for cr in call_refs:
+                    k = (cr.file, cr.start_line, cr.end_line, cr.role)
+                    if k not in seen_ref_keys:
+                        seen_ref_keys.add(k)
+                        refs.append(cr)
 
                 ev = TracedModuleEvent(
                     event_id=ev_id,
@@ -423,6 +485,7 @@ def run_meta_trace(
                     module=mod,
                     inputs=in_specs,
                     input_tensor_ids=in_ids,
+                    input_arg_names=in_arg_names,
                     source_refs=refs,
                     order=order_seq[0],
                 )
@@ -441,22 +504,22 @@ def run_meta_trace(
             ev = module_stack.pop()
             out_tensors = _extract_tensors(output)
             for name, t in out_tensors:
-                sp = mode.register_tensor(t, name=name, producer_id=ev.event_id)
+                sp = mode.register_tensor(t, name=name or None, producer_id=ev.event_id)
                 ev.outputs.append(sp)
                 ev.output_tensor_ids.append(sp.tensor_id)
+                ev.output_arg_names.append(name or None)
         finally:
             mode._in_hook = False
 
     for name, mod in model.named_modules():
         if name == "":
-            continue  # Skip root model wrapper to avoid redundant outer container
+            continue
         handles.append(mod.register_forward_pre_hook(make_pre_hook(name), with_kwargs=True))
         handles.append(mod.register_forward_hook(_post_hook, with_kwargs=True))
 
     try:
         with torch.no_grad(), mode:
             out = model(**inputs)
-        # Register root outputs (preserve top-level field names like "logits")
         for name, t in _extract_tensors(out):
             sp = mode.lookup_tensor_spec(t, name=name)
             out_sp = TensorSpec(

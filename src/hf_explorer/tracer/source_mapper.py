@@ -1,4 +1,8 @@
-"""Inspect + AST source attribution mapping modules and traced ops to real HF modeling_*.py lines."""
+"""Inspect + AST source attribution mapping modules and traced ops to real HF modeling_*.py lines.
+
+Preserves full multi-file call chains (e.g. `modeling_deepseek_v3.py:219 -> moe.py:415`)
+along with Python 3.11+ bytecode column offsets (`co_positions`) for sub-line disambiguation.
+"""
 
 from __future__ import annotations
 
@@ -23,8 +27,23 @@ class ClassSpan:
     forward_end: int | None = None
 
 
+def _frame_col_span(frame: Any) -> tuple[int | None, int | None]:
+    """Extract 0-based (col_start, col_end) for the executing bytecode instruction (Python 3.11+)."""
+    try:
+        positions = frame.f_code.co_positions()
+        idx = frame.f_lasti // 2
+        if idx < 0:
+            return None, None
+        for i, pos in enumerate(positions):
+            if i == idx:
+                return pos[2], pos[3]
+    except Exception:
+        pass
+    return None, None
+
+
 class SourceMapper:
-    """Indexes Hugging Face Python source files and resolves call frames & nn.Module classes."""
+    """Indexes Hugging Face Python source files and resolves call stacks & nn.Module classes."""
 
     def __init__(self, primary_model_cls: type) -> None:
         self._path_to_id: dict[str, str] = {}
@@ -63,7 +82,6 @@ class SourceMapper:
         except Exception:
             return None
 
-        # Choose a clean short file_id (e.g. "modeling_llama.py"; disambiguate with parent dir if needed)
         base_id = p.name
         fid = base_id
         if fid in self._files:
@@ -117,17 +135,16 @@ class SourceMapper:
         if "/torch/" in norm and "/transformers/" not in norm:
             return False
         if "/transformers/" in norm or "/transformers_modules/" in norm:
-            # Skip noisy generic dispatch/decorator/hook wrappers unless nothing else matches
             skip_names = (
                 "modeling_utils.py",
                 "utils/generic.py",
                 "utils/deprecation.py",
+                "utils/doc.py",
                 "generation/utils.py",
             )
             if any(norm.endswith(s) for s in skip_names):
                 return False
             return True
-        # Also include local custom modeling files
         if "modeling_" in Path(norm).name:
             return True
         return False
@@ -188,32 +205,58 @@ class SourceMapper:
                 pass
         return refs
 
-    def capture_callsite_ref(self, role: str = "op", max_depth: int = 24) -> SourceRef | None:
-        """Walk the live Python stack and return the innermost frame inside HF modeling code."""
+    def capture_callsite_refs(self, role: str = "op", max_depth: int = 32) -> list[SourceRef]:
+        """Walk the live Python stack and return ordered HF frames: [innermost impl/op, ..., primary caller]."""
         frame = sys._getframe(2)
         depth = 0
-        fallback_ref: SourceRef | None = None
+        refs: list[SourceRef] = []
+        seen: set[tuple[str, int]] = set()
+        found_primary = False
+
         while frame is not None and depth < max_depth:
             fname = frame.f_code.co_filename
             if self._is_relevant_hf_path(fname):
                 abs_p = str(Path(fname).resolve())
                 fid = self.register_file(abs_p)
                 if fid:
-                    ref = SourceRef(
-                        file=fid,
-                        start_line=frame.f_lineno,
-                        end_line=frame.f_lineno,
-                        role=role,  # type: ignore[arg-type]
-                        symbol=frame.f_code.co_name,
-                    )
-                    # Strongly prefer the primary modeling_*.py file if present on stack
-                    if fid == self.primary_file_id:
-                        return ref
-                    if fallback_ref is None:
-                        fallback_ref = ref
+                    ln = frame.f_lineno
+                    key = (fid, ln)
+                    if key not in seen:
+                        seen.add(key)
+                        col_s, col_e = _frame_col_span(frame)
+                        is_first = len(refs) == 0
+                        is_prim = fid == self.primary_file_id
+                        if is_first:
+                            ref_role = role if is_prim else "impl"
+                        else:
+                            ref_role = "call"
+                        refs.append(
+                            SourceRef(
+                                file=fid,
+                                start_line=ln,
+                                end_line=ln,
+                                col_start=col_s,
+                                col_end=col_e,
+                                role=ref_role,  # type: ignore[arg-type]
+                                symbol=frame.f_code.co_name,
+                            )
+                        )
+                        if is_prim:
+                            found_primary = True
+                            break
+                        if len(refs) >= 4 and found_primary:
+                            break
             frame = frame.f_back
             depth += 1
-        return fallback_ref
+
+        # Cap secondary frames while always preserving innermost + primary caller
+        if len(refs) > 4:
+            refs = refs[:2] + refs[-2:]
+        return refs
+
+    def capture_callsite_ref(self, role: str = "op", max_depth: int = 32) -> SourceRef | None:
+        refs = self.capture_callsite_refs(role=role, max_depth=max_depth)
+        return refs[0] if refs else None
 
     @property
     def sources(self) -> dict[str, SourceFile]:

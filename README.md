@@ -4,10 +4,10 @@ Interactive browser-based architectural X-Ray explorer for Hugging Face `transfo
 
 ## Features
 
-- **Zero Weight Downloads**: Instantiates models on `torch.device("meta")` from `AutoConfig` (supporting Hub `repo_id` with automatic `trust_remote_code`, local directories, and offline presets) and probes `.safetensors` JSON headers via HTTP Range requests for true checkpoint dtypes and shard maps.
-- **Automated Semantic X-Ray**: Traces real forward passes with `nn.Module` hooks + `TorchFunctionMode` (including synthetic proxies for MoE `.nonzero()`/`torch.where()` dispatch), automatically folds sequential and periodic repeating layer groups (`DecoderLayer × 32`, `Group × 15`, `Group × 10`), detects tied weights, and renders semantic shapes (trapezoids, hexagons, inline activation plots, RoPE/Attention glyphs).
-- **Bi-Directional HF Code Sync**: Links every diagram node and op directly to the authentic Hugging Face `modeling_*.py` source in CodeMirror 6 with live-recomputed inline tensor shape ghosts. Clicking a code line automatically expands collapsed ancestor blocks and centers the matching op.
-- **Prefill vs. Decode What-If Lab**: Switch between **Prefill** (`S = prompt`) and **Decode** (`S = 1, KV = context`) with live `B / S / KV / dtype` controls, arithmetic intensity (`Compute` vs `Mem-bound`), and X-Ray node overlays (`Family`, `Params`, `FLOPs`, `KV Cache`, `Dtype`).
+- **Zero Weight Downloads & Authentic Quant/Packing**: Instantiates models on `torch.device("meta")` with authentic `config.dtype` and probes `.safetensors` JSON headers via HTTP Range requests, resolving packed sub-byte formats (`MXFP4`/`NVFP4` 2× packed in `U8`, `INT4` GPTQ/AWQ/`compressed-tensors` 8× packed in `I32`, blockwise `FP8` + scale/zero-point overhead) per tensor.
+- **Verified Semantic X-Ray (`v2.0` IR)**: Traces real forward passes with `nn.Module` hooks + `TorchFunctionMode` (dual-probe prime-sized symbolic shape solving, `__setitem__`/in-place tracking, eval-mode identity elision, explicit container input/output ports, periodic repeat folding, and 6 hard IR faithfulness invariants enforced in `validate_ir()`).
+- **Multi-File Bi-Directional HF Code Sync**: Links every diagram node and op to full multi-file Hugging Face call stacks (e.g. `modeling_deepseek_v3.py:219 → moe.py:415` for `grouped_mm`) with live-recomputed inline tensor shape/dtype ghosts, column-aware line clicks, and call-chain breadcrumbs.
+- **HW-Independent Structural Prefill/Decode Lab**: Switch between **Prefill** (`S = prompt`) and **Decode** (`S = 1, KV = context`) with live `B / S / KV` controls, exact GEMM `M×K×N` geometry, authentic weight/KV/SSM-state bytes, pure HW-independent `FLOPs/Byte`, clickable labeled activation arrows, WASD/keyboard navigation, and CSV/JSON IR export.
 
 ## Quickstart
 

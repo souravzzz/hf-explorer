@@ -10,6 +10,7 @@ export type SemanticFamily =
   | 'residual'
   | 'output'
   | 'structure'
+  | 'param'
   | 'op';
 
 export type VisualShape =
@@ -20,9 +21,12 @@ export type VisualShape =
   | 'circle_op'
   | 'plot'
   | 'bars'
-  | 'io';
+  | 'io'
+  | 'param';
 
-export type NodeKind = 'io' | 'module' | 'repeat' | 'op';
+export type NodeKind = 'io' | 'param' | 'module' | 'repeat' | 'op';
+
+export type DtypeSource = 'checkpoint' | 'quant_config' | 'config_dtype' | 'meta_default';
 
 export interface TensorSpec {
   tensor_id: string;
@@ -32,14 +36,45 @@ export interface TensorSpec {
   dtype: string;
 }
 
+export interface PortSpec {
+  id: string;
+  name: string;
+  direction: 'in' | 'out';
+  tensor_id?: string | null;
+  shape: number[];
+  sym_shape: (string | number)[];
+  dtype?: string | null;
+}
+
+export interface QuantAuxTensor {
+  name: string;
+  role: 'scale' | 'scale_inv' | 'zero_point' | 'global_scale' | 'g_idx' | 'other';
+  shape: number[];
+  dtype: string;
+  byte_size: number;
+  shard?: string | null;
+}
+
 export interface ParameterInfo {
   name: string;
   shape: number[];
   num_params: number;
   meta_dtype: string;
+  logical_dtype: string;
+  storage_dtype: string;
+  storage_shape: number[];
+  pack_factor: number;
+  bits_per_elem: number;
+  effective_bits_per_elem: number;
+  group_size?: number | null;
+  quant_method?: string | null;
+  dtype_source: DtypeSource;
   checkpoint_dtype?: string | null;
   shard?: string | null;
-  byte_size?: number | null;
+  byte_size: number;
+  aux_bytes: number;
+  total_bytes: number;
+  aux_tensors: QuantAuxTensor[];
   tied_to?: string | null;
   quant_meta?: Record<string, unknown> | null;
 }
@@ -48,8 +83,20 @@ export interface SourceRef {
   file: string;
   start_line: number;
   end_line: number;
-  role: 'definition' | 'init' | 'call' | 'op';
+  col_start?: number | null;
+  col_end?: number | null;
+  role: 'impl' | 'definition' | 'init' | 'call' | 'op';
   symbol?: string | null;
+}
+
+export interface GemmSpec {
+  op: string;
+  m_expr: string;
+  k: number;
+  n: number;
+  groups: number;
+  active_groups: number;
+  dtype?: string | null;
 }
 
 export interface NodeMetrics {
@@ -58,9 +105,19 @@ export interface NodeMetrics {
   flops_per_token: number;
   flops_prefill_base: number;
   flops_quadratic_coeff: number;
+  is_causal_attention: boolean;
   activation_elems_per_token: number;
+  activation_bytes_per_token: number;
+  kv_elems_per_token: number;
   kv_bytes_per_token: number;
+  kv_window_size?: number | null;
+  state_bytes_per_seq: number;
   weight_bytes: number;
+  active_weight_bytes: number;
+  moe_total_expert_bytes: number;
+  moe_num_experts: number;
+  moe_top_k: number;
+  gemm_shapes: GemmSpec[];
 }
 
 export interface GraphNode {
@@ -84,6 +141,8 @@ export interface GraphNode {
   op_attrs: Record<string, unknown>;
   inputs: TensorSpec[];
   outputs: TensorSpec[];
+  input_ports: PortSpec[];
+  output_ports: PortSpec[];
   parameters: ParameterInfo[];
   metrics: NodeMetrics;
   source_refs: SourceRef[];
@@ -93,8 +152,12 @@ export interface GraphEdge {
   id: string;
   source: string;
   target: string;
+  source_port?: string | null;
+  target_port?: string | null;
+  is_boundary: boolean;
   tensor_id?: string | null;
-  kind: 'data' | 'skip' | 'tied_weight' | 'state';
+  arg_name?: string | null;
+  kind: 'data' | 'skip' | 'tied_weight' | 'state' | 'param';
   label?: string | null;
   shape: number[];
   sym_shape: (string | number)[];
@@ -131,6 +194,19 @@ export interface NamedAxis {
   editable: boolean;
 }
 
+export interface ValidationCheck {
+  name: string;
+  passed: boolean;
+  severity: 'error' | 'warning' | 'info';
+  summary: string;
+  details: string[];
+}
+
+export interface ValidationReport {
+  passed: boolean;
+  checks: ValidationCheck[];
+}
+
 export interface ModelMeta {
   id: string;
   display_name: string;
@@ -142,9 +218,15 @@ export interface ModelMeta {
   trace_warnings: string[];
   batch_size: number;
   seq_len: number;
+  activation_dtype: string;
+  weight_dtype_summary: string;
+  dtype_source: DtypeSource;
   config: Record<string, unknown>;
   total_params: number;
   active_params: number;
+  total_weight_bytes: number;
+  active_weight_bytes: number;
+  untraced_params: number;
   checkpoint: CheckpointSummary;
   named_axes: NamedAxis[];
 }
@@ -156,6 +238,7 @@ export interface ModelIR {
   nodes: GraphNode[];
   edges: GraphEdge[];
   line_index: Record<string, Record<string, LineAnnotation>>;
+  validation: ValidationReport;
 }
 
 export interface PresetSummary {
@@ -179,12 +262,10 @@ export interface HubSearchHit {
 
 export type ExecMode = 'prefill' | 'decode';
 export type OverlayMode = 'family' | 'params' | 'flops' | 'kv' | 'dtype';
-export type LayoutDirection = 'DOWN' | 'UP';
 
 export interface WhatIfState {
   execMode: ExecMode;
   batchSize: number;
   seqLen: number;
   kvLen: number;
-  dtypeBytes: number; // 2 = bf16/fp16, 1 = fp8, 0.5 = int4, 4 = fp32
 }

@@ -1,16 +1,32 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { Maximize2, Minimize2, Minus, Plus, RotateCcw } from 'lucide-react';
+import {
+  CheckCircle2,
+  AlertTriangle,
+  Maximize2,
+  Minimize2,
+  Minus,
+  Plus,
+  Search,
+  Tag,
+  X,
+} from 'lucide-react';
 import type {
+  GraphEdge,
   GraphNode,
-  LayoutDirection,
   ModelIR,
   OverlayMode,
   WhatIfState,
 } from '../types/ir';
-import { computeElkLayout, type LaidOutNode, type LayoutResult } from '../lib/elkLayout';
+import {
+  computeElkLayout,
+  type LaidOutEdge,
+  type LaidOutNode,
+  type LayoutResult,
+} from '../lib/elkLayout';
 import {
   evalNodeCost,
   formatBytes,
+  formatCompactShape,
   formatCount,
   formatFlops,
   getDominantDtype,
@@ -21,18 +37,21 @@ interface DiagramCanvasProps {
   ir: ModelIR;
   expandedIds: Set<string>;
   selectedNodeId: string | null;
+  selectedEdge: GraphEdge | null;
   focusOrigin: 'diagram' | 'code' | null;
   rawOps: boolean;
-  direction: LayoutDirection;
   overlay: OverlayMode;
   whatIf: WhatIfState;
   onSelectNode: (nodeId: string | null) => void;
+  onSelectEdge: (edge: GraphEdge | null) => void;
+  onJumpToNode: (nodeId: string) => void;
   onToggleExpand: (nodeId: string) => void;
+  onCollapseContainer: (nodeId: string) => void;
   onExpandAll: () => void;
   onCollapseAll: () => void;
 }
 
-function roundedOrthogonalPath(pts: { x: number; y: number }[], radius = 7): string {
+function roundedOrthogonalPath(pts: { x: number; y: number }[], radius = 6): string {
   if (pts.length < 2) return '';
   let d = `M ${pts[0].x.toFixed(1)},${pts[0].y.toFixed(1)}`;
   for (let i = 1; i < pts.length - 1; i++) {
@@ -58,71 +77,29 @@ function roundedOrthogonalPath(pts: { x: number; y: number }[], radius = 7): str
   return d;
 }
 
+function edgeLabelAnchor(pts: { x: number; y: number }[]): { x: number; y: number } | null {
+  if (pts.length < 2) return null;
+  // Pick midpoint of the longest segment
+  let bestLen = -1;
+  let bestMid = { x: (pts[0].x + pts[1].x) / 2, y: (pts[0].y + pts[1].y) / 2 };
+  for (let i = 0; i < pts.length - 1; i++) {
+    const len = Math.hypot(pts[i + 1].x - pts[i].x, pts[i + 1].y - pts[i].y);
+    if (len > bestLen) {
+      bestLen = len;
+      bestMid = { x: (pts[i].x + pts[i + 1].x) / 2, y: (pts[i].y + pts[i + 1].y) / 2 };
+    }
+  }
+  return bestMid;
+}
+
 function familyColors(family: GraphNode['family']): { fill: string; stroke: string } {
+  if (family === 'param') {
+    return { fill: '#f8fafc', stroke: '#94a3b8' };
+  }
   return {
     fill: `var(--fam-${family}-fill)`,
     stroke: `var(--fam-${family}-stroke)`,
   };
-}
-
-function renderActivationCurve(glyph: string | null | undefined, cx: number, cy: number, w = 36, h = 20) {
-  const x0 = cx - w / 2;
-  const y0 = cy + h / 2;
-  const x1 = cx + w / 2;
-  const y1 = cy - h / 2;
-  const midX = cx;
-  const midY = cy + 2;
-
-  let curve = '';
-  if (glyph === 'sigmoid') {
-    curve = `M ${x0 + 3},${y0 - 2} C ${cx - 4},${y0 - 2} ${cx + 4},${y1 + 2} ${x1 - 3},${y1 + 2}`;
-  } else if (glyph === 'relu' || glyph === 'relu2') {
-    curve = `M ${x0 + 3},${midY} L ${midX},${midY} Q ${midX + w * 0.25},${midY} ${x1 - 3},${y1 + 2}`;
-  } else if (glyph === 'tanh') {
-    curve = `M ${x0 + 3},${y0 - 2} C ${cx - 3},${y0 - 2} ${cx + 3},${y1 + 2} ${x1 - 3},${y1 + 2}`;
-  } else {
-    // SiLU / GELU dip then linear rise
-    curve = `M ${x0 + 3},${midY} Q ${midX - 4},${midY + 3} ${midX},${midY} L ${x1 - 3},${y1 + 2}`;
-  }
-
-  return (
-    <g pointerEvents="none">
-      <line x1={x0 + 2} y1={midY} x2={x1 - 2} y2={midY} stroke="#cbd5e1" strokeWidth="0.9" />
-      <line x1={midX} y1={y1 + 1} x2={midX} y2={y0 - 1} stroke="#cbd5e1" strokeWidth="0.9" />
-      <path d={curve} fill="none" stroke="var(--ink-primary)" strokeWidth="1.7" strokeLinecap="round" />
-    </g>
-  );
-}
-
-function renderSoftmaxBars(cx: number, cy: number) {
-  const heights = [6, 15, 10, 4, 8];
-  const barW = 4.2;
-  const gap = 2.2;
-  const totalW = heights.length * barW + (heights.length - 1) * gap;
-  const startX = cx - totalW / 2;
-  const baseY = cy + 8;
-  return (
-    <g pointerEvents="none">
-      {heights.map((bh, idx) => (
-        <rect
-          key={idx}
-          x={startX + idx * (barW + gap)}
-          y={baseY - bh}
-          width={barW}
-          height={bh}
-          rx={1}
-          fill="#0f766e"
-          opacity={0.78}
-        />
-      ))}
-      <path
-        d={`M ${startX - 2},${baseY - 2} L ${startX - 2},${baseY + 2} L ${startX + totalW + 2},${baseY + 2} L ${startX + totalW + 2},${baseY - 2}`}
-        fill="none"
-        stroke="#111827"
-        strokeWidth="1.2"
-      />
-    </g>
-  );
 }
 
 const ZOOM_STEPS = [0.35, 0.5, 0.67, 0.8, 1, 1.25, 1.5, 2];
@@ -131,36 +108,48 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
   ir,
   expandedIds,
   selectedNodeId,
+  selectedEdge,
   focusOrigin,
   rawOps,
-  direction,
   overlay,
   whatIf,
   onSelectNode,
+  onSelectEdge,
+  onJumpToNode,
   onToggleExpand,
+  onCollapseContainer,
   onExpandAll,
   onCollapseAll,
 }) => {
   const [layout, setLayout] = useState<LayoutResult | null>(null);
   const [zoom, setZoom] = useState<number>(1);
   const [fitScale, setFitScale] = useState<number>(1);
+  const [hoveredEdgeId, setHoveredEdgeId] = useState<string | null>(null);
+  const [showAllEdgeLabels, setShowAllEdgeLabels] = useState<boolean>(false);
+  const [showValidationPanel, setShowValidationPanel] = useState<boolean>(false);
+  const [searchOpen, setSearchOpen] = useState<boolean>(false);
+  const [searchQuery, setSearchQuery] = useState<string>('');
+
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
   const anchorRef = useRef<{ id: string; top: number; scrollLeft: number } | null>(null);
 
-  // Run ELK layout whenever graph visibility or expansion changes
+  // Run Top-Down ELK layout whenever graph visibility or expansion changes
   useEffect(() => {
     let cancelled = false;
-    computeElkLayout(ir, expandedIds, rawOps, direction).then((res) => {
+    computeElkLayout(ir, expandedIds, rawOps).then((res) => {
       if (!cancelled) setLayout(res);
     });
     return () => {
       cancelled = true;
     };
-  }, [ir, expandedIds, rawOps, direction]);
+  }, [ir, expandedIds, rawOps]);
 
-  // Auto-fit diagram comfortably when model changes
   useEffect(() => {
     setZoom(1);
+    setShowValidationPanel(false);
+    setSearchOpen(false);
+    setSearchQuery('');
   }, [ir.model.id]);
 
   useLayoutEffect(() => {
@@ -173,7 +162,7 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
     setFitScale(Math.max(0.45, s));
   }, [layout?.width, layout?.height]);
 
-  // Scroll anchoring after expand/collapse (ByHand pattern!)
+  // Scroll anchoring after expand/collapse
   useLayoutEffect(() => {
     const anchor = anchorRef.current;
     const el = scrollRef.current;
@@ -185,12 +174,10 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
     el.scrollBy({ top: rect.top - anchor.top, left: 0 });
   }, [layout]);
 
-  // Smoothly scroll to node when triggered from CodePane click
-  useEffect(() => {
-    if (!selectedNodeId || focusOrigin !== 'code' || !layout) return;
+  const centerNodeInView = useCallback((nodeId: string) => {
     const el = scrollRef.current;
     if (!el) return;
-    const nodeEl = el.querySelector(`[data-node-id="${CSS.escape(selectedNodeId)}"]`);
+    const nodeEl = el.querySelector(`[data-node-id="${CSS.escape(nodeId)}"]`);
     if (!nodeEl) return;
     const nr = nodeEl.getBoundingClientRect();
     const er = el.getBoundingClientRect();
@@ -199,7 +186,13 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
     if (Math.abs(dx) > 4 || Math.abs(dy) > 4) {
       el.scrollBy({ left: dx, top: dy, behavior: 'smooth' });
     }
-  }, [selectedNodeId, focusOrigin, layout]);
+  }, []);
+
+  // Center node when focused from code click
+  useEffect(() => {
+    if (!selectedNodeId || focusOrigin !== 'code' || !layout) return;
+    centerNodeInView(selectedNodeId);
+  }, [selectedNodeId, focusOrigin, layout, centerNodeInView]);
 
   // Ctrl+wheel zoom
   useEffect(() => {
@@ -230,27 +223,260 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
     [onToggleExpand]
   );
 
-  // Keyboard shortcuts (Enter to open/close, Escape to clear, +/-/0 zoom)
-  const handleKeyDown = (e: React.KeyboardEvent) => {
-    if (e.key === 'Enter' && selectedNodeId) {
-      const n = layout?.nodes.find((x) => x.id === selectedNodeId);
-      if (n?.node.is_expandable) {
-        e.preventDefault();
-        triggerToggleExpand(selectedNodeId);
-      }
-    } else if (e.key === 'Escape') {
-      onSelectNode(null);
-    } else if ((e.key === '+' || e.key === '=') && !e.metaKey && !e.ctrlKey) {
-      e.preventDefault();
-      setZoom((z) => ZOOM_STEPS.find((s) => s > z + 0.02) ?? 2);
-    } else if (e.key === '-' && !e.metaKey && !e.ctrlKey) {
-      e.preventDefault();
-      setZoom((z) => [...ZOOM_STEPS].reverse().find((s) => s < z - 0.02) ?? 0.35);
-    } else if (e.key === '0' && !e.metaKey && !e.ctrlKey) {
-      e.preventDefault();
-      setZoom(1);
+  // Build visible navigation maps (upstream, downstream, parallel siblings) for WASD/Arrow navigation
+  const navGraph = useMemo(() => {
+    const byId = new Map<string, LaidOutNode>();
+    const outMap = new Map<string, string[]>();
+    const inMap = new Map<string, string[]>();
+    if (!layout) return { byId, outMap, inMap };
+
+    for (const n of layout.nodes) byId.set(n.id, n);
+    for (const e of layout.edges) {
+      if (e.isTied) continue;
+      // Skip boundary edges in direct sibling nav so W/S steps cleanly through inner nodes
+      if (e.edge.is_boundary) continue;
+      const outs = outMap.get(e.edge.source) || [];
+      if (!outs.includes(e.edge.target)) outs.push(e.edge.target);
+      outMap.set(e.edge.source, outs);
+      const ins = inMap.get(e.edge.target) || [];
+      if (!ins.includes(e.edge.source)) ins.push(e.edge.source);
+      inMap.set(e.edge.target, ins);
     }
-  };
+    return { byId, outMap, inMap };
+  }, [layout]);
+
+  const navigateDirection = useCallback(
+    (dir: 'up' | 'down' | 'left' | 'right') => {
+      if (!layout || !layout.nodes.length) return;
+      if (!selectedNodeId) {
+        const first = layout.nodes.find((n) => n.depth === 0) || layout.nodes[0];
+        if (first) {
+          onSelectNode(first.id);
+          centerNodeInView(first.id);
+        }
+        return;
+      }
+      const cur = navGraph.byId.get(selectedNodeId);
+      if (!cur) return;
+
+      let nextId: string | null = null;
+      const curCx = cur.x + cur.width / 2;
+      const curCy = cur.y + cur.height / 2;
+
+      if (dir === 'down') {
+        // If on an expanded container, step into its topmost child
+        if (cur.isExpandedContainer) {
+          const kids = layout.nodes
+            .filter((n) => n.node.parent_id === cur.id)
+            .sort((a, b) => a.y - b.y || a.x - b.x);
+          if (kids.length) nextId = kids[0].id;
+        }
+        if (!nextId) {
+          const outs = (navGraph.outMap.get(cur.id) || [])
+            .map((id) => navGraph.byId.get(id))
+            .filter((n): n is LaidOutNode => Boolean(n && n.y >= cur.y - 4));
+          if (outs.length) {
+            outs.sort((a, b) => Math.abs(a.x + a.width / 2 - curCx) - Math.abs(b.x + b.width / 2 - curCx) || a.y - b.y);
+            nextId = outs[0].id;
+          } else {
+            // Spatial fallback: nearest node strictly below in same parent
+            const below = layout.nodes
+              .filter((n) => n.id !== cur.id && n.node.parent_id === cur.node.parent_id && n.y > cur.y + 8)
+              .sort((a, b) => a.y - b.y || Math.abs(a.x + a.width / 2 - curCx) - Math.abs(b.x + b.width / 2 - curCx));
+            if (below.length) {
+              nextId = below[0].id;
+            } else if (cur.node.parent_id) {
+              // Exit bottom of container to container's downstream neighbor
+              const pOuts = navGraph.outMap.get(cur.node.parent_id) || [];
+              if (pOuts.length) nextId = pOuts[0];
+            }
+          }
+        }
+      } else if (dir === 'up') {
+        const ins = (navGraph.inMap.get(cur.id) || [])
+          .map((id) => navGraph.byId.get(id))
+          .filter((n): n is LaidOutNode => Boolean(n && n.y <= cur.y + 4));
+        if (ins.length) {
+          ins.sort((a, b) => Math.abs(a.x + a.width / 2 - curCx) - Math.abs(b.x + b.width / 2 - curCx) || b.y - a.y);
+          nextId = ins[0].id;
+        } else {
+          const above = layout.nodes
+            .filter((n) => n.id !== cur.id && n.node.parent_id === cur.node.parent_id && n.y < cur.y - 8)
+            .sort((a, b) => b.y - a.y || Math.abs(a.x + a.width / 2 - curCx) - Math.abs(b.x + b.width / 2 - curCx));
+          if (above.length) {
+            nextId = above[0].id;
+          } else if (cur.node.parent_id) {
+            nextId = cur.node.parent_id;
+          }
+        }
+      } else {
+        // Left / Right: move to sibling at similar Y band (parallel branches like Q/K/V or Router/Experts/Shared)
+        const siblings = layout.nodes.filter(
+          (n) =>
+            n.id !== cur.id &&
+            n.node.parent_id === cur.node.parent_id &&
+            Math.abs(n.y + n.height / 2 - curCy) < Math.max(cur.height, n.height) * 1.4 &&
+            (dir === 'left' ? n.x + n.width / 2 < curCx - 4 : n.x + n.width / 2 > curCx + 4)
+        );
+        if (siblings.length) {
+          siblings.sort((a, b) =>
+            dir === 'left'
+              ? b.x + b.width / 2 - (a.x + a.width / 2)
+              : a.x + a.width / 2 - (b.x + b.width / 2)
+          );
+          nextId = siblings[0].id;
+        }
+      }
+
+      if (nextId) {
+        onSelectNode(nextId);
+        centerNodeInView(nextId);
+      }
+    },
+    [layout, selectedNodeId, navGraph, onSelectNode, centerNodeInView]
+  );
+
+  // Global keyboard handler (ignores input/textarea/select/CodeMirror focus)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (target) {
+        const tag = target.tagName;
+        if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target.closest('.cm-editor')) {
+          if (e.key === 'Escape' && searchOpen) {
+            setSearchOpen(false);
+            setSearchQuery('');
+          }
+          return;
+        }
+      }
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+
+      const k = e.key;
+      if (k === '/') {
+        e.preventDefault();
+        setSearchOpen(true);
+        setTimeout(() => searchInputRef.current?.focus(), 0);
+        return;
+      }
+      if (k === 'Escape') {
+        if (searchOpen) {
+          setSearchOpen(false);
+          setSearchQuery('');
+        } else if (showValidationPanel) {
+          setShowValidationPanel(false);
+        } else {
+          onSelectNode(null);
+          onSelectEdge(null);
+        }
+        return;
+      }
+      if (k === 'w' || k === 'W' || k === 'ArrowUp') {
+        e.preventDefault();
+        navigateDirection('up');
+        return;
+      }
+      if (k === 's' || k === 'S' || k === 'ArrowDown') {
+        e.preventDefault();
+        navigateDirection('down');
+        return;
+      }
+      if (k === 'a' || k === 'A' || k === 'ArrowLeft') {
+        e.preventDefault();
+        navigateDirection('left');
+        return;
+      }
+      if (k === 'd' || k === 'D' || k === 'ArrowRight') {
+        e.preventDefault();
+        navigateDirection('right');
+        return;
+      }
+      if ((k === 'Enter' && e.shiftKey) || k === 'Backspace' || k === 'q' || k === 'Q') {
+        if (!selectedNodeId) return;
+        const cur = navGraph.byId.get(selectedNodeId);
+        if (!cur) return;
+        e.preventDefault();
+        if (cur.isExpandedContainer) {
+          onCollapseContainer(cur.id);
+        } else if (cur.node.parent_id && expandedIds.has(cur.node.parent_id)) {
+          const parentId = cur.node.parent_id;
+          onCollapseContainer(parentId);
+          onSelectNode(parentId);
+        }
+        return;
+      }
+      if ((k === 'Enter' && !e.shiftKey) || k === 'e' || k === 'E') {
+        if (!selectedNodeId) return;
+        const cur = navGraph.byId.get(selectedNodeId);
+        if (cur?.node.is_expandable) {
+          e.preventDefault();
+          triggerToggleExpand(selectedNodeId);
+        }
+        return;
+      }
+      if (k === 'f' || k === 'F') {
+        if (selectedNodeId) {
+          e.preventDefault();
+          centerNodeInView(selectedNodeId);
+        }
+        return;
+      }
+      if (k === '+' || k === '=') {
+        e.preventDefault();
+        setZoom((z) => ZOOM_STEPS.find((s) => s > z + 0.02) ?? 2);
+        return;
+      }
+      if (k === '-') {
+        e.preventDefault();
+        setZoom((z) => [...ZOOM_STEPS].reverse().find((s) => s < z - 0.02) ?? 0.35);
+        return;
+      }
+      if (k === '0') {
+        e.preventDefault();
+        setZoom(1);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [
+    searchOpen,
+    showValidationPanel,
+    selectedNodeId,
+    navGraph,
+    expandedIds,
+    navigateDirection,
+    onSelectNode,
+    onSelectEdge,
+    onCollapseContainer,
+    triggerToggleExpand,
+    centerNodeInView,
+  ]);
+
+  // Quick search results
+  const searchMatches = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return [];
+    return ir.nodes
+      .filter((n) => {
+        if (!rawOps && n.is_plumbing) return false;
+        const hay = `${n.label} ${n.module_path || ''} ${n.module_class || ''} ${n.op_name || ''} ${n.id}`.toLowerCase();
+        return hay.includes(q);
+      })
+      .slice(0, 12);
+  }, [ir.nodes, searchQuery, rawOps]);
+
+  // Compute fan-in/fan-out degree per visible node so multi-I/O edges auto-display concise labels!
+  const edgeDegrees = useMemo(() => {
+    const inDeg = new Map<string, number>();
+    const outDeg = new Map<string, number>();
+    if (!layout) return { inDeg, outDeg };
+    for (const e of layout.edges) {
+      if (e.isTied || e.edge.is_boundary) continue;
+      outDeg.set(e.edge.source, (outDeg.get(e.edge.source) || 0) + 1);
+      inDeg.set(e.edge.target, (inDeg.get(e.edge.target) || 0) + 1);
+    }
+    return { inDeg, outDeg };
+  }, [layout]);
 
   // Precompute max values for heatmap overlays
   const overlayStats = useMemo(() => {
@@ -260,18 +486,17 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
     let maxKv = 1;
     const costs = new Map<string, ReturnType<typeof evalNodeCost>>();
     for (const item of layout.nodes) {
-      if (item.isExpandedContainer || item.node.kind === 'io') continue;
+      if (item.isExpandedContainer || item.node.kind === 'io' || item.node.kind === 'param') continue;
       const c = evalNodeCost(item.node, whatIf);
       costs.set(item.id, c);
       if (c.totalParams > maxParams) maxParams = c.totalParams;
       if (c.flops > maxFlops) maxFlops = c.flops;
-      if (c.kvBytes > maxKv) maxKv = c.kvBytes;
+      if (c.kvBytes + c.stateBytes > maxKv) maxKv = c.kvBytes + c.stateBytes;
     }
     return { costs, maxParams, maxFlops, maxKv };
   }, [layout, overlay, whatIf]);
 
   const effectiveScale = fitScale * zoom;
-  const selectedItem = layout?.nodes.find((n) => n.id === selectedNodeId) ?? null;
 
   const getNodeStyle = (item: LaidOutNode) => {
     const isSelected = item.id === selectedNodeId;
@@ -287,7 +512,7 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
         strokeWidth: 1.4,
       };
     }
-    if (overlay !== 'family' && overlayStats && item.node.kind !== 'io') {
+    if (overlay !== 'family' && overlayStats && item.node.kind !== 'io' && item.node.kind !== 'param') {
       const c = overlayStats.costs.get(item.id);
       if (overlay === 'params' && c) {
         return { ...heatColor(c.totalParams / overlayStats.maxParams, false), strokeWidth: 1.6 };
@@ -296,11 +521,14 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
         return { ...heatColor(c.flops / overlayStats.maxFlops, false), strokeWidth: 1.6 };
       }
       if (overlay === 'kv' && c) {
-        return { ...heatColor(c.kvBytes / overlayStats.maxKv, false), strokeWidth: 1.6 };
+        return { ...heatColor((c.kvBytes + c.stateBytes) / overlayStats.maxKv, false), strokeWidth: 1.6 };
       }
       if (overlay === 'dtype') {
         const dt = getDominantDtype(item.node);
-        if (dt?.includes('8') || dt?.includes('4')) {
+        if (dt?.includes('4')) {
+          return { fill: '#fef2f2', stroke: '#dc2626', strokeWidth: 1.6 };
+        }
+        if (dt?.includes('8')) {
           return { fill: '#fef3c7', stroke: '#d97706', strokeWidth: 1.6 };
         }
         if (dt?.includes('16')) {
@@ -311,24 +539,146 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
         }
       }
     }
-    return { ...familyColors(item.node.family), strokeWidth: 1.5 };
+    return { ...familyColors(item.node.family), strokeWidth: 1.4 };
   };
 
   const getOverlayMetricTag = (item: LaidOutNode): string | null => {
-    if (overlay === 'family' || item.isExpandedContainer || item.node.kind === 'io') return null;
+    if (overlay === 'family' || item.isExpandedContainer || item.node.kind === 'io' || item.node.kind === 'param') {
+      return null;
+    }
     if (overlay === 'dtype') return getDominantDtype(item.node);
     const c = overlayStats?.costs.get(item.id);
     if (!c) return null;
     if (overlay === 'params' && c.totalParams > 0) return formatCount(c.totalParams);
     if (overlay === 'flops' && c.flops > 0) return formatFlops(c.flops);
-    if (overlay === 'kv' && c.kvBytes > 0) return formatBytes(c.kvBytes);
+    if (overlay === 'kv' && c.kvBytes + c.stateBytes > 0) return formatBytes(c.kvBytes + c.stateBytes);
     return null;
   };
 
+  const formatEdgeInlineLabel = (e: LaidOutEdge): string | null => {
+    if (e.isTied) return null;
+    const isSel = selectedEdge?.id === e.id;
+    const isHov = hoveredEdgeId === e.id;
+    const isMultiIO =
+      !e.edge.is_boundary &&
+      ((edgeDegrees.inDeg.get(e.edge.target) || 0) > 1 ||
+        (edgeDegrees.outDeg.get(e.edge.source) || 0) > 1);
+    const shouldShow = isSel || isHov || showAllEdgeLabels || (isMultiIO && Boolean(e.edge.arg_name));
+    if (!shouldShow) return null;
+
+    const compactShape = formatCompactShape(e.edge.shape, e.edge.sym_shape, whatIf);
+    if (isSel || isHov) {
+      const parts = [e.edge.arg_name, compactShape, e.edge.dtype].filter(Boolean);
+      return parts.join(' ') || null;
+    }
+    if (showAllEdgeLabels) {
+      return compactShape || e.edge.arg_name || null;
+    }
+    // Multi-I/O concise label
+    return e.edge.arg_name || compactShape || null;
+  };
+
+  const valChecks = ir.validation?.checks || [];
+  const passedCount = valChecks.filter((c) => c.passed).length;
+
   return (
     <div className="relative h-full w-full flex flex-col bg-[var(--bg-canvas)] overflow-hidden">
-      {/* Floating Toolbar: Expand/Collapse All + Zoom Pill */}
+      {/* Top-Left: Invariant Trust Badge + Trace Warnings */}
+      <div className="absolute top-3 left-3 z-20 flex flex-col items-start gap-1.5">
+        {valChecks.length > 0 && (
+          <div className="relative">
+            <button
+              type="button"
+              data-testid="validation-badge"
+              onClick={() => setShowValidationPanel((v) => !v)}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border text-[11px] font-mono-code shadow-xs backdrop-blur transition-colors ${
+                ir.validation.passed
+                  ? 'bg-white/95 border-[#86efac] text-[#166534] hover:bg-[#f0fdf4]'
+                  : 'bg-[#fef2f2]/95 border-[#fca5a5] text-[#991b1b] hover:bg-[#fee2e2]'
+              }`}
+              title="Click to inspect IR faithfulness invariants"
+            >
+              {ir.validation.passed ? (
+                <CheckCircle2 className="w-3.5 h-3.5 text-[#16a34a]" />
+              ) : (
+                <AlertTriangle className="w-3.5 h-3.5 text-[#dc2626]" />
+              )}
+              <span>
+                {passedCount}/{valChecks.length} invariants
+              </span>
+            </button>
+
+            {showValidationPanel && (
+              <div className="mt-1.5 w-80 rounded-lg bg-white border border-[var(--border-strong)] shadow-lg p-2.5 text-[11px] space-y-1.5">
+                <div className="flex items-center justify-between border-b border-[var(--border-hairline)] pb-1">
+                  <span className="font-display font-semibold text-xs text-[var(--ink-primary)]">
+                    IR Faithfulness Invariants
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setShowValidationPanel(false)}
+                    className="p-0.5 rounded hover:bg-[var(--bg-subtle)] text-[var(--ink-muted)]"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                </div>
+                {valChecks.map((c) => (
+                  <div key={c.name} className="space-y-0.5">
+                    <div className="flex items-start gap-1.5">
+                      <span className={c.passed ? 'text-[#16a34a] font-bold' : 'text-[#dc2626] font-bold'}>
+                        {c.passed ? '✓' : '✗'}
+                      </span>
+                      <div className="min-w-0">
+                        <span className="font-mono-code font-medium text-[var(--ink-primary)]">
+                          {c.name}
+                        </span>
+                        <div className="text-[10.5px] text-[var(--ink-secondary)]">{c.summary}</div>
+                      </div>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+
+        {ir.model.trace_warnings.length > 0 && (
+          <div className="max-w-md px-2.5 py-1 rounded-md bg-[#fffbeb] border border-[#fcd34d] text-[10.5px] text-[#92400e]">
+            {ir.model.trace_warnings[0]}
+          </div>
+        )}
+      </div>
+
+      {/* Top-Right Floating Toolbar: Search + Edge Labels + Expand/Reset + Zoom */}
       <div className="absolute top-3 right-3 z-20 flex items-center gap-1.5">
+        <button
+          type="button"
+          onClick={() => {
+            setSearchOpen(true);
+            setTimeout(() => searchInputRef.current?.focus(), 0);
+          }}
+          className="inline-flex items-center gap-1 bg-white/95 backdrop-blur border border-[var(--border-hairline)] rounded-full shadow-xs px-2.5 py-1 text-[11px] text-[var(--ink-secondary)] hover:bg-[var(--bg-subtle)]"
+          title="Jump to node / op (/)"
+        >
+          <Search className="w-3 h-3" />
+          <span className="font-mono-code text-[10px]">/</span>
+        </button>
+
+        <button
+          type="button"
+          data-testid="edge-labels-toggle"
+          onClick={() => setShowAllEdgeLabels((v) => !v)}
+          className={`inline-flex items-center gap-1 rounded-full border shadow-xs px-2.5 py-1 text-[11px] transition-colors ${
+            showAllEdgeLabels
+              ? 'bg-[#111827] text-white border-[#111827]'
+              : 'bg-white/95 text-[var(--ink-secondary)] border-[var(--border-hairline)] hover:bg-[var(--bg-subtle)]'
+          }`}
+          title="Toggle shape labels on all activation arrows"
+        >
+          <Tag className="w-3 h-3" />
+          <span>Shapes</span>
+        </button>
+
         <div className="inline-flex items-center bg-white/95 backdrop-blur border border-[var(--border-hairline)] rounded-full shadow-xs px-1 py-0.5 text-[11px] text-[var(--ink-secondary)]">
           <button
             type="button"
@@ -384,21 +734,86 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
         </div>
       </div>
 
-      {/* Subtle Trace Warning Banner if fallback occurred */}
-      {ir.model.trace_warnings.length > 0 && (
-        <div className="absolute top-3 left-3 z-20 max-w-md px-2.5 py-1.5 rounded-md bg-[#fffbeb] border border-[#fcd34d] text-[11px] text-[#92400e]">
-          {ir.model.trace_warnings[0]}
+      {/* Quick Node Search Overlay (/) */}
+      {searchOpen && (
+        <div className="absolute top-12 right-3 z-30 w-80 bg-white border border-[var(--border-strong)] rounded-lg shadow-xl overflow-hidden">
+          <div className="flex items-center gap-2 px-2.5 py-1.5 border-b border-[var(--border-hairline)]">
+            <Search className="w-3.5 h-3.5 text-[var(--ink-muted)]" />
+            <input
+              ref={searchInputRef}
+              type="text"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && searchMatches.length > 0) {
+                  e.preventDefault();
+                  onJumpToNode(searchMatches[0].id);
+                  setSearchOpen(false);
+                  setSearchQuery('');
+                } else if (e.key === 'Escape') {
+                  setSearchOpen(false);
+                  setSearchQuery('');
+                }
+              }}
+              placeholder="Jump to module, op, path (e.g. grouped_mm)…"
+              className="flex-1 text-xs bg-transparent focus:outline-none font-mono-code"
+            />
+            <button
+              type="button"
+              onClick={() => {
+                setSearchOpen(false);
+                setSearchQuery('');
+              }}
+              className="p-0.5 text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+          {searchMatches.length > 0 && (
+            <div className="max-h-60 overflow-y-auto divide-y divide-[var(--border-hairline)]">
+              {searchMatches.map((m) => (
+                <button
+                  key={m.id}
+                  type="button"
+                  onClick={() => {
+                    onJumpToNode(m.id);
+                    setSearchOpen(false);
+                    setSearchQuery('');
+                  }}
+                  className="w-full px-2.5 py-1.5 text-left hover:bg-[var(--bg-subtle)] flex items-center justify-between gap-2 text-xs"
+                >
+                  <span className="font-medium text-[var(--ink-primary)] truncate">{m.label}</span>
+                  <span className="font-mono-code text-[10px] text-[var(--ink-muted)] truncate max-w-[165px]">
+                    {m.module_path || m.op_name || m.id}
+                  </span>
+                </button>
+              ))}
+            </div>
+          )}
         </div>
       )}
+
+      {/* Subtle Keyboard Hints Strip (bottom-left) */}
+      <div className="absolute bottom-2.5 left-3 z-10 pointer-events-none hidden lg:flex items-center gap-2 text-[10px] font-mono-code text-[var(--ink-muted)] bg-white/85 px-2 py-0.5 rounded border border-[var(--border-hairline)]">
+        <span>WASD/Arrows: nav</span>
+        <span>·</span>
+        <span>Enter: open</span>
+        <span>·</span>
+        <span>Shift+Enter / ⌫: close</span>
+        <span>·</span>
+        <span>/: find</span>
+        <span>·</span>
+        <span>F: focus</span>
+      </div>
 
       {/* Scrollable SVG Canvas */}
       <div
         ref={scrollRef}
         tabIndex={0}
-        onKeyDown={handleKeyDown}
         onClick={(e) => {
           if (e.target === e.currentTarget || (e.target as Element).tagName === 'svg') {
             onSelectNode(null);
+            onSelectEdge(null);
           }
         }}
         className="flex-1 overflow-auto focus:outline-none p-5 flex justify-center items-start"
@@ -419,8 +834,8 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
                 viewBox="0 0 8 8"
                 refX="7"
                 refY="4"
-                markerWidth="6.5"
-                markerHeight="6.5"
+                markerWidth="6"
+                markerHeight="6"
                 orient="auto-start-reverse"
               >
                 <path d="M0,0.5 L7.5,4 L0,7.5 z" fill="var(--edge-data)" />
@@ -430,8 +845,8 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
                 viewBox="0 0 8 8"
                 refX="7"
                 refY="4"
-                markerWidth="6.5"
-                markerHeight="6.5"
+                markerWidth="6"
+                markerHeight="6"
                 orient="auto-start-reverse"
               >
                 <path d="M0,0.5 L7.5,4 L0,7.5 z" fill="var(--edge-skip)" />
@@ -446,6 +861,17 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
                 orient="auto-start-reverse"
               >
                 <path d="M0,0.5 L7.5,4 L0,7.5 z" fill="var(--lit-stroke)" />
+              </marker>
+              <marker
+                id="xray-arrow-sel"
+                viewBox="0 0 8 8"
+                refX="7"
+                refY="4"
+                markerWidth="6.5"
+                markerHeight="6.5"
+                orient="auto-start-reverse"
+              >
+                <path d="M0,0.5 L7.5,4 L0,7.5 z" fill="#2563eb" />
               </marker>
             </defs>
 
@@ -474,79 +900,179 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
                       className="node-shape"
                       width={item.width}
                       height={item.height}
-                      rx={10}
+                      rx={8}
                       fill={st.fill}
                       stroke={st.stroke}
                       strokeWidth={st.strokeWidth}
                     />
                     <path
-                      d={`M 0,10 Q 0,0 10,0 L ${item.width - 10},0 Q ${item.width},0 ${item.width},10 L ${item.width},28 L 0,28 Z`}
+                      d={`M 0,8 Q 0,0 8,0 L ${item.width - 8},0 Q ${item.width},0 ${item.width},8 L ${item.width},26 L 0,26 Z`}
                       fill={isSel ? st.fill : 'var(--fam-container-header)'}
                       stroke={st.stroke}
                       strokeWidth={0.8}
                     />
-                    <text x={12} y={18} fontSize={12} className="node-title">
+                    <text x={10} y={17} fontSize={11.5} className="node-title">
                       {item.node.label}
                       {item.node.repeat_count > 1 ? ` × ${item.node.repeat_count}` : ''}
                     </text>
                     {item.node.badges.length > 0 && (
                       <text
-                        x={item.width - 10}
-                        y={18}
-                        fontSize={10}
+                        x={item.width - 26}
+                        y={17}
+                        fontSize={9.5}
                         textAnchor="end"
                         className="node-sub"
                       >
                         {item.node.badges.slice(0, 2).join(' · ')}
                       </text>
                     )}
+                    {/* 1-click Collapse Button on Container Header */}
+                    <g
+                      transform={`translate(${item.width - 18}, 5)`}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        triggerToggleExpand(item.id);
+                      }}
+                      className="cursor-pointer"
+                    >
+                      <title>Collapse block (Shift+Enter)</title>
+                      <rect
+                        width={14}
+                        height={14}
+                        rx={3}
+                        fill="white"
+                        stroke={st.stroke}
+                        strokeWidth={0.9}
+                      />
+                      <line x1={3.5} y1={7} x2={10.5} y2={7} stroke={st.stroke} strokeWidth={1.4} />
+                    </g>
                   </g>
                 );
               })}
 
-            {/* Layer 2: Edges */}
+            {/* Layer 2: Clickable & Labeled Edges */}
             <g className="xray-edges">
               {layout.edges.map((e) => {
-                const d = roundedOrthogonalPath(e.points, 7);
+                const d = roundedOrthogonalPath(e.points, 6);
+                const isSelectedEdge = selectedEdge?.id === e.id;
+                const isHoveredEdge = hoveredEdgeId === e.id;
                 const isLit =
                   selectedNodeId !== null &&
                   (e.edge.source === selectedNodeId || e.edge.target === selectedNodeId);
                 const isSkip = e.edge.kind === 'skip';
+                const isParam = e.edge.kind === 'param';
+                const isState = e.edge.kind === 'state';
                 const marker = e.isTied
                   ? undefined
-                  : isLit
+                  : isSelectedEdge
+                  ? 'url(#xray-arrow-sel)'
+                  : isLit || isHoveredEdge
                   ? 'url(#xray-arrow-lit)'
                   : isSkip
                   ? 'url(#xray-arrow-skip)'
                   : 'url(#xray-arrow)';
+
+                const inlineLabel = formatEdgeInlineLabel(e);
+                const anchor = inlineLabel ? edgeLabelAnchor(e.points) : null;
+
                 return (
-                  <g key={e.id}>
+                  <g
+                    key={e.id}
+                    data-edge-id={e.id}
+                    className="cursor-pointer"
+                    onMouseEnter={() => setHoveredEdgeId(e.id)}
+                    onMouseLeave={() => setHoveredEdgeId((prev) => (prev === e.id ? null : prev))}
+                    onClick={(ev) => {
+                      ev.stopPropagation();
+                      onSelectEdge(e.edge);
+                    }}
+                  >
+                    {/* Wide invisible hit target for easy edge selection */}
+                    <path d={d} fill="none" stroke="transparent" strokeWidth={12} />
                     <path
                       d={d}
                       className={`edge-path ${e.isTied ? 'tied' : isSkip ? 'skip' : ''} ${
-                        isLit ? 'lit' : ''
+                        isLit || isHoveredEdge ? 'lit' : ''
                       }`}
+                      style={
+                        isSelectedEdge
+                          ? { stroke: '#2563eb', strokeWidth: 2.5 }
+                          : isParam
+                          ? { strokeDasharray: '3 2', stroke: '#94a3b8' }
+                          : isState
+                          ? { strokeDasharray: '5 3', stroke: '#0e7490' }
+                          : undefined
+                      }
                       markerEnd={marker}
                     />
                     {isSkip && e.points.length > 0 && (
-                      <circle
-                        cx={e.points[0].x}
-                        cy={e.points[0].y}
-                        r={2.8}
-                        fill="var(--edge-skip)"
-                      />
+                      <circle cx={e.points[0].x} cy={e.points[0].y} r={2.5} fill="var(--edge-skip)" />
                     )}
                     {e.isTied && e.points.length >= 3 && (
                       <text
                         x={e.points[1].x - 6}
                         y={(e.points[1].y + e.points[2].y) / 2 + 3}
-                        fontSize={10.5}
+                        fontSize={10}
                         textAnchor="end"
                         className="node-sub"
                       >
                         tied
                       </text>
                     )}
+                    {inlineLabel && anchor && (
+                      <g transform={`translate(${anchor.x}, ${anchor.y})`} pointerEvents="none">
+                        <rect
+                          x={-(inlineLabel.length * 3.1 + 5)}
+                          y={-7.5}
+                          width={inlineLabel.length * 6.2 + 10}
+                          height={14}
+                          rx={3}
+                          fill={isSelectedEdge ? '#eff6ff' : 'rgba(255,255,255,0.94)'}
+                          stroke={isSelectedEdge ? '#2563eb' : 'var(--border-hairline)'}
+                          strokeWidth={0.8}
+                        />
+                        <text
+                          x={0}
+                          y={2.5}
+                          fontSize={9}
+                          textAnchor="middle"
+                          fontFamily="IBM Plex Mono, ui-monospace, monospace"
+                          fill={isSelectedEdge ? '#1d4ed8' : 'var(--ink-secondary)'}
+                        >
+                          {inlineLabel}
+                        </text>
+                      </g>
+                    )}
+                  </g>
+                );
+              })}
+            </g>
+
+            {/* Layer 2.5: Expanded Container Input/Output Ports */}
+            <g className="xray-ports">
+              {layout.ports.map((lp) => {
+                const isIn = lp.port.direction === 'in';
+                const labelY = isIn ? lp.y + 12 : lp.y - 6;
+                return (
+                  <g key={lp.id} pointerEvents="none">
+                    <circle
+                      cx={lp.x}
+                      cy={lp.y}
+                      r={3.5}
+                      fill={isIn ? '#ffffff' : '#0f766e'}
+                      stroke={isIn ? '#2563eb' : '#0f766e'}
+                      strokeWidth={1.3}
+                    />
+                    <text
+                      x={lp.x}
+                      y={labelY}
+                      fontSize={8.5}
+                      textAnchor="middle"
+                      fontFamily="IBM Plex Mono, ui-monospace, monospace"
+                      fill="var(--ink-muted)"
+                    >
+                      {lp.port.name}
+                    </text>
                   </g>
                 );
               })}
@@ -580,17 +1106,53 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
                   >
                     <title>
                       {`${node.label}${node.module_class ? ` (${node.module_class})` : ''}${
-                        node.is_expandable ? ' — double-click or press Enter to expand' : ''
+                        node.is_expandable ? ' — double-click or Enter to expand' : ''
                       }`}
                     </title>
 
-                    {/* Shape Geometry */}
                     {node.visual_shape === 'io' ? (
                       <>
-                        <rect width={w} height={h} fill="transparent" />
-                        <text x={cx} y={cy + 4} fontSize={14} textAnchor="middle" className="node-io">
+                        <rect
+                          className="node-shape"
+                          width={w}
+                          height={h}
+                          rx={15}
+                          fill="#f8fafc"
+                          stroke={item.id === selectedNodeId ? st.stroke : '#cbd5e1'}
+                          strokeWidth={item.id === selectedNodeId ? 2 : 1.1}
+                        />
+                        <text x={cx} y={cy + 4} fontSize={12.5} textAnchor="middle" className="node-io">
                           {node.label}
                         </text>
+                      </>
+                    ) : node.visual_shape === 'param' || node.kind === 'param' ? (
+                      <>
+                        <rect
+                          className="node-shape"
+                          width={w}
+                          height={h}
+                          rx={5}
+                          fill={st.fill}
+                          stroke={st.stroke}
+                          strokeWidth={1.1}
+                          strokeDasharray="3 2"
+                        />
+                        <text
+                          x={cx}
+                          y={node.subtitle ? 14 : cy + 3.5}
+                          fontSize={10.5}
+                          textAnchor="middle"
+                          fontFamily="IBM Plex Mono, ui-monospace, monospace"
+                          fontWeight={600}
+                          fill="var(--ink-primary)"
+                        >
+                          {node.label}
+                        </text>
+                        {node.subtitle && (
+                          <text x={cx} y={27} fontSize={9} textAnchor="middle" className="node-sub">
+                            {node.subtitle}
+                          </text>
+                        )}
                       </>
                     ) : node.visual_shape === 'circle_op' ? (
                       <>
@@ -603,119 +1165,15 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
                           stroke={st.stroke}
                           strokeWidth={st.strokeWidth}
                         />
-                        {node.glyph === 'rope' ? (
-                          <path
-                            d={`M ${cx - 9},${cy} Q ${cx - 4.5},${cy - 8} ${cx},${cy} T ${cx + 9},${cy}`}
-                            fill="none"
-                            stroke={st.stroke}
-                            strokeWidth="1.8"
-                            strokeLinecap="round"
-                          />
-                        ) : (
-                          <text
-                            x={cx}
-                            y={cy + 5}
-                            fontSize={16}
-                            textAnchor="middle"
-                            className="node-title"
-                          >
-                            {node.label}
-                          </text>
-                        )}
-                      </>
-                    ) : node.visual_shape === 'plot' ? (
-                      <>
-                        <rect
-                          className="node-shape"
-                          width={w}
-                          height={h}
-                          rx={6}
-                          fill={st.fill}
-                          stroke={st.stroke}
-                          strokeWidth={1.1}
-                          strokeDasharray="2 2"
-                          opacity={0.7}
-                        />
-                        {renderActivationCurve(node.glyph, cx, cy - 3, 36, 18)}
-                        <text x={cx} y={h - 4} fontSize={9.5} textAnchor="middle" className="node-sub">
+                        <text
+                          x={cx}
+                          y={cy + 5}
+                          fontSize={15}
+                          textAnchor="middle"
+                          className="node-title"
+                        >
                           {node.label}
                         </text>
-                      </>
-                    ) : node.visual_shape === 'bars' ? (
-                      <>
-                        <rect width={w} height={h} fill="transparent" />
-                        {renderSoftmaxBars(cx, cy - 4)}
-                        <text x={cx} y={h - 2} fontSize={10} textAnchor="middle" className="node-sub">
-                          {node.label}
-                        </text>
-                      </>
-                    ) : node.visual_shape === 'trapezoid_up' ? (
-                      <>
-                        <polygon
-                          className="node-shape"
-                          points={`${w * 0.2},1 ${w * 0.8},1 ${w - 1},${h - 1} 1,${h - 1}`}
-                          fill={st.fill}
-                          stroke={st.stroke}
-                          strokeWidth={st.strokeWidth}
-                          strokeLinejoin="round"
-                        />
-                        <text x={cx} y={h * 0.48} fontSize={13} textAnchor="middle" className="node-title">
-                          {node.label}
-                        </text>
-                        {node.subtitle && (
-                          <text x={cx} y={h * 0.78} fontSize={10.5} textAnchor="middle" className="node-sub">
-                            {node.subtitle}
-                          </text>
-                        )}
-                      </>
-                    ) : node.visual_shape === 'trapezoid_down' ? (
-                      <>
-                        <polygon
-                          className="node-shape"
-                          points={`1,1 ${w - 1},1 ${w * 0.8},${h - 1} ${w * 0.2},${h - 1}`}
-                          fill={st.fill}
-                          stroke={st.stroke}
-                          strokeWidth={st.strokeWidth}
-                          strokeLinejoin="round"
-                        />
-                        <text x={cx} y={h * 0.44} fontSize={12.5} textAnchor="middle" className="node-title">
-                          {node.label}
-                        </text>
-                        {node.subtitle && (
-                          <text x={cx} y={h * 0.74} fontSize={10} textAnchor="middle" className="node-sub">
-                            {node.subtitle}
-                          </text>
-                        )}
-                      </>
-                    ) : node.visual_shape === 'hexagon' ? (
-                      <>
-                        <polygon
-                          className="node-shape"
-                          points={`${cx},1 ${w - 2},${h * 0.5} ${cx},${h - 1} 2,${h * 0.5}`}
-                          fill={st.fill}
-                          stroke={st.stroke}
-                          strokeWidth={st.strokeWidth}
-                          strokeLinejoin="round"
-                        />
-                        <line
-                          x1={14}
-                          y1={cy}
-                          x2={w - 14}
-                          y2={cy}
-                          stroke={st.stroke}
-                          strokeWidth={0.8}
-                          strokeDasharray="3 2"
-                          opacity={0.5}
-                        />
-                        <text x={cx} y={cy - 10} fontSize={11.5} textAnchor="middle" className="node-title">
-                          {node.label}
-                        </text>
-                        {renderActivationCurve(node.glyph, cx, cy + 4, 28, 14)}
-                        {node.subtitle && (
-                          <text x={cx} y={h - 8} fontSize={9.5} textAnchor="middle" className="node-sub">
-                            {node.subtitle}
-                          </text>
-                        )}
                       </>
                     ) : (
                       <>
@@ -723,48 +1181,41 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
                           className="node-shape"
                           width={w}
                           height={h}
-                          rx={9}
+                          rx={7}
                           fill={st.fill}
                           stroke={st.stroke}
                           strokeWidth={st.strokeWidth}
                         />
-                        {/* Subtle stacked-card effect for repeat × N blocks */}
                         {node.kind === 'repeat' && (
                           <rect
-                            x={3}
+                            x={4}
                             y={h}
-                            width={w - 6}
+                            width={w - 8}
                             height={3}
                             rx={1.5}
                             fill={st.stroke}
-                            opacity={0.35}
+                            opacity={0.4}
                           />
                         )}
                         <text
                           x={cx}
-                          y={node.subtitle || node.badges.length ? 20 : cy + 4.5}
-                          fontSize={13}
+                          y={node.subtitle || node.badges.length ? 19 : cy + 4.5}
+                          fontSize={12.5}
                           textAnchor="middle"
                           className="node-title"
                         >
                           {node.label}
                         </text>
                         {node.subtitle && (
-                          <text
-                            x={cx}
-                            y={36}
-                            fontSize={10.5}
-                            textAnchor="middle"
-                            className="node-sub"
-                          >
+                          <text x={cx} y={34} fontSize={10} textAnchor="middle" className="node-sub">
                             {node.subtitle}
                           </text>
                         )}
                         {node.badges.length > 0 && (
                           <text
                             x={cx}
-                            y={node.subtitle ? 51 : 36}
-                            fontSize={9.8}
+                            y={node.subtitle ? 49 : 34}
+                            fontSize={9.5}
                             textAnchor="middle"
                             className="node-sub"
                             fill={st.stroke}
@@ -772,15 +1223,14 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
                             {node.badges.slice(0, 3).join(' · ')}
                           </text>
                         )}
-                        {/* Subtle expand chevron cue */}
                         {node.is_expandable && (
                           <text
                             x={w - 10}
-                            y={15}
-                            fontSize={10}
+                            y={14}
+                            fontSize={10.5}
                             textAnchor="middle"
                             fill={st.stroke}
-                            opacity={0.75}
+                            opacity={0.8}
                             pointerEvents="none"
                           >
                             +
@@ -801,87 +1251,26 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
                           fill="#111827"
                         />
                         <text
-                          x={-(metricTag.length * 6.2) / 2 - 3}
+                          x={-metricTag.length * 3.1 - 3}
                           y={9}
-                          fontSize={9.5}
+                          fontSize={9.2}
                           textAnchor="middle"
                           fill="#ffffff"
-                          className="font-mono-code"
+                          fontFamily="IBM Plex Mono, ui-monospace, monospace"
                         >
                           {metricTag}
                         </text>
                       </g>
                     )}
-
-                    {/* Decode KV-cache / Recurrent State Badge */}
-                    {whatIf.execMode === 'decode' &&
-                      (node.family === 'attention' || node.family === 'ssm') && (
-                        <g transform={`translate(6, -7)`} pointerEvents="none">
-                          <rect
-                            x={0}
-                            y={-2}
-                            width={node.family === 'ssm' ? 56 : 54}
-                            height={15}
-                            rx={7.5}
-                            fill={node.family === 'ssm' ? '#0e7490' : '#7c3aed'}
-                          />
-                          <text
-                            x={node.family === 'ssm' ? 28 : 27}
-                            y={9}
-                            fontSize={9}
-                            textAnchor="middle"
-                            fill="#ffffff"
-                            className="font-mono-code"
-                          >
-                            {node.family === 'ssm' ? 'State O(1)' : `KV ${whatIf.kvLen}`}
-                          </text>
-                        </g>
-                      )}
                   </g>
                 );
               })}
-
-            {/* Floating "Enter to open/close" Hint Pill beside selected expandable node (ByHand style!) */}
-            {selectedItem && selectedItem.node.is_expandable && (
-              <g
-                transform={`translate(${selectedItem.x + selectedItem.width + 8}, ${
-                  selectedItem.y + (selectedItem.isExpandedContainer ? 6 : selectedItem.height / 2 - 11)
-                })`}
-                className="cursor-pointer"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  triggerToggleExpand(selectedItem.id);
-                }}
-              >
-                <rect
-                  width={96}
-                  height={22}
-                  rx={5}
-                  fill="#ffffff"
-                  stroke="#cbd5e1"
-                  strokeWidth={1}
-                />
-                <text x={48} y={14.5} fontSize={10.5} textAnchor="middle" className="node-sub">
-                  ↵ Enter {selectedItem.isExpandedContainer ? 'close' : 'open'}
-                </text>
-              </g>
-            )}
           </svg>
         ) : (
-          <div className="h-full w-full flex items-center justify-center text-sm text-[var(--ink-muted)] font-mono-code">
+          <div className="self-center text-xs text-[var(--ink-muted)] font-mono-code">
             Computing schematic layout…
           </div>
         )}
-      </div>
-
-      {/* Bottom Hint Bar */}
-      <div className="px-3 py-1 border-t border-[var(--border-hairline)] bg-[var(--bg-chrome)] text-[11px] text-[var(--ink-muted)] flex items-center justify-between shrink-0">
-        <span>
-          Click node to sync HF code · Double-click or <kbd className="px-1 py-0.2 rounded bg-white border border-[var(--border-hairline)] font-mono-code text-[10px]">Enter</kbd> to expand/collapse · Ctrl+Scroll to zoom
-        </span>
-        <span className="font-mono-code">
-          {ir.model.architecture} · {ir.model.trace_mode === 'meta_dynamic' ? 'meta-traced' : 'static'}
-        </span>
       </div>
     </div>
   );

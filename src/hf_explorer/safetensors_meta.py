@@ -1,14 +1,23 @@
-"""Zero-download safetensors header & index metadata reader.
+"""Zero-download safetensors header & index metadata reader with HF quantization/packing support.
 
 Reads ONLY the compact JSON header (bytes 0..8+header_len) from local or remote
 Hugging Face Hub `.safetensors` files using HTTP Range requests, plus
 `model.safetensors.index.json` when sharded. Never downloads tensor weight bytes.
+
+Handles packed sub-byte HF checkpoint conventions:
+- MXFP4 (`*_blocks` U8 2× packed + `*_scales` U8 E8M0 per 32)
+- NVFP4 / FP4 (`weight_packed`/`weight` U8 2× packed + `weight_scale` F8_E4M3 per 16 + `weight_scale_2`)
+- INT4/INT8 GPTQ / AWQ / compressed-tensors / Kimi (`qweight`/`weight_packed` I32 8× or U8 2× packed + `scales`/`weight_scale` + `qzeros`/`weight_zero_point` + `g_idx`)
+- Fine-grained / blockwise FP8 (`F8_E4M3`/`F8_E5M2` + `weight_scale_inv` / `weight_scale`)
+- BitsAndBytes NF4/FP4 (`U8` 2× packed + `weight.absmax` / `weight.quant_map`)
 """
 
 from __future__ import annotations
 
+import fnmatch
 import json
-import os
+import math
+import re
 import struct
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -18,27 +27,101 @@ import httpx
 from huggingface_hub import hf_hub_url
 from huggingface_hub.utils import build_hf_headers
 
-from .schema import CheckpointSummary
+from .schema import CheckpointSummary, DtypeSource, QuantAuxTensor
 
 CACHE_DIR = Path.home() / ".cache" / "hf-explorer" / "safetensors-meta"
 
 DTYPE_BYTES: dict[str, float] = {
-    "F64": 8,
-    "I64": 8,
-    "U64": 8,
-    "F32": 4,
-    "I32": 4,
-    "U32": 4,
-    "F16": 2,
-    "BF16": 2,
-    "I16": 2,
-    "U16": 2,
-    "F8_E4M3": 1,
-    "F8_E5M2": 1,
-    "I8": 1,
-    "U8": 1,
-    "BOOL": 1,
+    "F64": 8.0,
+    "I64": 8.0,
+    "U64": 8.0,
+    "F32": 4.0,
+    "I32": 4.0,
+    "U32": 4.0,
+    "F16": 2.0,
+    "BF16": 2.0,
+    "I16": 2.0,
+    "U16": 2.0,
+    "F8_E4M3": 1.0,
+    "F8_E5M2": 1.0,
+    "I8": 1.0,
+    "U8": 1.0,
+    "BOOL": 1.0,
+    "F4": 0.5,
+    "FP4": 0.5,
+    "MXFP4": 0.5,
+    "NVFP4": 0.5,
+    "NF4": 0.5,
+    "INT4": 0.5,
+    "I4": 0.5,
+    "U4": 0.5,
 }
+
+TORCH_TO_STORAGE_DTYPE: dict[str, str] = {
+    "float64": "F64",
+    "float32": "F32",
+    "float16": "F16",
+    "bfloat16": "BF16",
+    "float8_e4m3fn": "F8_E4M3",
+    "float8_e5m2": "F8_E5M2",
+    "int64": "I64",
+    "int32": "I32",
+    "int16": "I16",
+    "int8": "I8",
+    "uint8": "U8",
+    "bool": "BOOL",
+}
+
+STORAGE_TO_LOGICAL_DTYPE: dict[str, str] = {
+    "F64": "float64",
+    "F32": "float32",
+    "F16": "float16",
+    "BF16": "bfloat16",
+    "F8_E4M3": "fp8_e4m3",
+    "F8_E5M2": "fp8_e5m2",
+    "I64": "int64",
+    "I32": "int32",
+    "U32": "uint32",
+    "I16": "int16",
+    "U16": "uint16",
+    "I8": "int8",
+    "U8": "uint8",
+    "BOOL": "bool",
+}
+
+
+def storage_dtype_bytes(dtype_str: str) -> float:
+    up = dtype_str.upper().replace("TORCH.", "")
+    if up in DTYPE_BYTES:
+        return DTYPE_BYTES[up]
+    if "FLOAT64" in up or "INT64" in up:
+        return 8.0
+    if "FLOAT32" in up or "INT32" in up:
+        return 4.0
+    if "FLOAT16" in up or "BFLOAT16" in up or "INT16" in up:
+        return 2.0
+    if "E4M3" in up or "E5M2" in up or "FP8" in up or "INT8" in up or "UINT8" in up:
+        return 1.0
+    if "4" in up:
+        return 0.5
+    return 2.0
+
+
+def normalize_torch_dtype_str(dt: Any) -> str:
+    s = str(dt).replace("torch.", "").strip().lower()
+    if s in ("bf16", "bfloat16"):
+        return "bfloat16"
+    if s in ("fp16", "float16", "half"):
+        return "float16"
+    if s in ("fp32", "float32", "float"):
+        return "float32"
+    if s in ("fp64", "float64", "double"):
+        return "float64"
+    if s in ("fp8", "fp8_e4m3", "f8_e4m3", "float8_e4m3fn"):
+        return "fp8_e4m3"
+    if s in ("fp8_e5m2", "f8_e5m2", "float8_e5m2"):
+        return "fp8_e5m2"
+    return s
 
 
 @dataclass
@@ -51,36 +134,551 @@ class TensorMeta:
 
 
 @dataclass
+class ResolvedParamStorage:
+    logical_dtype: str
+    storage_dtype: str
+    storage_shape: list[int]
+    pack_factor: int
+    bits_per_elem: float
+    effective_bits_per_elem: float
+    group_size: int | None
+    quant_method: str | None
+    dtype_source: DtypeSource
+    checkpoint_dtype: str | None
+    shard: str | None
+    byte_size: int
+    aux_bytes: int
+    total_bytes: int
+    aux_tensors: list[QuantAuxTensor] = field(default_factory=list)
+    quant_meta: dict[str, Any] | None = None
+
+
+def _candidate_prefixes(param_name: str) -> list[str]:
+    cands = [param_name]
+    for alt in (
+        f"model.{param_name}",
+        param_name.removeprefix("model."),
+        f"language_model.{param_name}",
+        param_name.removeprefix("language_model."),
+        f"model.language_model.{param_name}",
+    ):
+        if alt and alt not in cands:
+            cands.append(alt)
+    return cands
+
+
+@dataclass
 class CheckpointMetadata:
     summary: CheckpointSummary = field(default_factory=CheckpointSummary)
     tensors: dict[str, TensorMeta] = field(default_factory=dict)
     weight_map: dict[str, str] = field(default_factory=dict)  # param_name -> shard
 
     def lookup(self, param_name: str) -> TensorMeta | None:
-        if param_name in self.tensors:
-            return self.tensors[param_name]
-        # Handle common prefix differences (e.g., model.embed_tokens vs embed_tokens)
-        for candidate in (
-            f"model.{param_name}",
-            param_name.removeprefix("model."),
-            f"language_model.{param_name}",
-            param_name.removeprefix("language_model."),
-            f"model.language_model.{param_name}",
-        ):
-            if candidate in self.tensors:
-                return self.tensors[candidate]
+        for cand in _candidate_prefixes(param_name):
+            if cand in self.tensors:
+                return self.tensors[cand]
         return None
 
+    def lookup_packed_primary(self, param_name: str) -> tuple[TensorMeta | None, str]:
+        """Look up a parameter's primary storage tensor, handling HF packed names."""
+        direct = self.lookup(param_name)
+        if direct is not None:
+            return direct, "direct"
+
+        # Try packed suffixes:
+        #   *.weight -> *.weight_packed, *.qweight, *.weight_blocks
+        #   *.gate_up_proj -> *.gate_up_proj_blocks, *.gate_up_proj_packed
+        for cand in _candidate_prefixes(param_name):
+            packed_variants: list[tuple[str, str]] = []
+            if cand.endswith(".weight"):
+                stem = cand[: -len(".weight")]
+                packed_variants.extend([
+                    (f"{stem}.weight_packed", "weight_packed"),
+                    (f"{stem}.qweight", "qweight"),
+                    (f"{stem}.weight_blocks", "blocks"),
+                ])
+            else:
+                packed_variants.extend([
+                    (f"{cand}_blocks", "blocks"),
+                    (f"{cand}_packed", "packed"),
+                    (f"{cand}.qweight", "qweight"),
+                ])
+            for vname, tag in packed_variants:
+                if vname in self.tensors:
+                    return self.tensors[vname], tag
+        return None, "none"
+
+    def lookup_aux_tensors(self, param_name: str, primary_name: str | None = None) -> list[QuantAuxTensor]:
+        """Collect scale, scale_inv, zero_point, g_idx, and absmax tensors belonging to `param_name`."""
+        found: list[QuantAuxTensor] = []
+        seen: set[str] = set()
+        bases: list[str] = []
+        if primary_name:
+            bases.append(primary_name)
+        bases.extend(_candidate_prefixes(param_name))
+
+        for base in bases:
+            stem = base[: -len(".weight")] if base.endswith(".weight") else base
+            if stem.endswith("_blocks"):
+                stem = stem[: -len("_blocks")]
+            elif stem.endswith("_packed"):
+                stem = stem[: -len("_packed")]
+            elif stem.endswith(".weight_packed"):
+                stem = stem[: -len(".weight_packed")]
+            elif stem.endswith(".qweight"):
+                stem = stem[: -len(".qweight")]
+
+            aux_candidates: list[tuple[str, str]] = [
+                (f"{stem}_scales", "scale"),
+                (f"{stem}.scales", "scale"),
+                (f"{stem}.weight_scale", "scale"),
+                (f"{stem}_scale", "scale"),
+                (f"{stem}.weight_scale_inv", "scale_inv"),
+                (f"{stem}_scale_inv", "scale_inv"),
+                (f"{stem}.weight_scale_2", "global_scale"),
+                (f"{stem}.input_scale", "global_scale"),
+                (f"{stem}.qzeros", "zero_point"),
+                (f"{stem}.weight_zero_point", "zero_point"),
+                (f"{stem}_zero_point", "zero_point"),
+                (f"{stem}.g_idx", "g_idx"),
+                (f"{stem}.weight.absmax", "scale"),
+                (f"{stem}.weight.quant_map", "other"),
+                (f"{stem}.weight.nested_absmax", "scale"),
+                (f"{stem}.weight.nested_quant_map", "other"),
+            ]
+            for aname, role in aux_candidates:
+                if aname in seen:
+                    continue
+                tmeta = self.tensors.get(aname)
+                if tmeta is not None:
+                    seen.add(aname)
+                    found.append(
+                        QuantAuxTensor(
+                            name=tmeta.name,
+                            role=role,  # type: ignore[arg-type]
+                            shape=list(tmeta.shape),
+                            dtype=tmeta.dtype,
+                            byte_size=tmeta.byte_size,
+                            shard=tmeta.shard,
+                        )
+                    )
+        return found
+
     def lookup_shard(self, param_name: str) -> str | None:
-        if param_name in self.weight_map:
-            return self.weight_map[param_name]
-        for candidate in (
-            f"model.{param_name}",
-            param_name.removeprefix("model."),
-        ):
-            if candidate in self.weight_map:
-                return self.weight_map[candidate]
+        for cand in _candidate_prefixes(param_name):
+            if cand in self.weight_map:
+                return self.weight_map[cand]
+            if cand.endswith(".weight"):
+                stem = cand[: -len(".weight")]
+                for suffix in (".weight_packed", ".qweight", ".weight_blocks"):
+                    if f"{stem}{suffix}" in self.weight_map:
+                        return self.weight_map[f"{stem}{suffix}"]
+            else:
+                for suffix in ("_blocks", "_packed"):
+                    if f"{cand}{suffix}" in self.weight_map:
+                        return self.weight_map[f"{cand}{suffix}"]
         return None
+
+
+def _matches_module_pattern(param_name: str, pattern: str) -> bool:
+    """Match a parameter or module path against HF ignore / target patterns (glob, regex, substring)."""
+    mod_path = param_name.rsplit(".", 1)[0] if "." in param_name else param_name
+    if pattern.startswith("re:"):
+        try:
+            rx = re.compile(pattern[3:])
+            return bool(rx.search(mod_path) or rx.search(param_name))
+        except re.error:
+            return False
+    if "*" in pattern or "?" in pattern:
+        return (
+            fnmatch.fnmatch(mod_path, pattern)
+            or fnmatch.fnmatch(param_name, pattern)
+            or fnmatch.fnmatch(mod_path.removeprefix("model."), pattern)
+        )
+    # Plain module name / leaf / prefix match
+    parts = mod_path.split(".")
+    return (
+        mod_path == pattern
+        or param_name == pattern
+        or pattern in parts
+        or mod_path.endswith(f".{pattern}")
+        or mod_path.startswith(f"{pattern}.")
+    )
+
+
+def _extract_quant_rule_for_param(
+    param_name: str,
+    logical_shape: list[int],
+    quant_cfg: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    """Determine if `quant_cfg` quantizes this specific parameter, and return its rule."""
+    if not quant_cfg or not isinstance(quant_cfg, dict):
+        return None
+
+    # 1D tensors (biases, LayerNorm/RMSNorm weights, router scales) are never quantized in HF schemes
+    if len(logical_shape) < 2:
+        return None
+    if param_name.endswith(".bias"):
+        return None
+    leaf = param_name.rsplit(".", 1)[-1]
+    if any(tok in param_name.lower() for tok in ("layernorm", "rmsnorm", "q_norm", "k_norm", ".norm.")):
+        return None
+
+    # Check ignore / modules_to_not_convert lists
+    ignore_list = (
+        quant_cfg.get("modules_to_not_convert")
+        or quant_cfg.get("ignored_layers")
+        or quant_cfg.get("ignore")
+        or quant_cfg.get("llm_int8_skip_modules")
+        or []
+    )
+    if isinstance(ignore_list, list):
+        for pat in ignore_list:
+            if isinstance(pat, str) and _matches_module_pattern(param_name, pat):
+                return None
+
+    method = str(quant_cfg.get("quant_method") or "").lower().strip()
+
+    # compressed-tensors (Kimi-K2.5/K3 INT4, NVFP4, FP8, W4A16, etc.)
+    if method == "compressed-tensors" or "config_groups" in quant_cfg:
+        groups = quant_cfg.get("config_groups") or {}
+        if isinstance(groups, dict):
+            for gname, gcfg in groups.items():
+                if not isinstance(gcfg, dict):
+                    continue
+                targets = gcfg.get("targets") or []
+                weights = gcfg.get("weights") or {}
+                if not isinstance(weights, dict) or not weights.get("num_bits"):
+                    continue
+                # If targets is ["Linear"] or matches this parameter, apply unless excluded
+                matched = not targets or any(
+                    t in ("Linear", "nn.Linear") or _matches_module_pattern(param_name, str(t))
+                    for t in targets
+                )
+                if not matched:
+                    continue
+                bits = int(weights.get("num_bits", 4))
+                wtype = str(weights.get("type", "int")).lower()
+                group_size = weights.get("group_size")
+                symmetric = bool(weights.get("symmetric", True))
+                fmt = str(quant_cfg.get("format") or gcfg.get("format") or "").lower()
+                if wtype == "float" and bits == 4:
+                    ldtype = "nvfp4" if ("nvfp4" in fmt or group_size == 16) else "mxfp4" if group_size == 32 else "fp4"
+                    storage_dt = "U8"
+                    pack = 2
+                    scale_bits = 8.0  # FP8 or E8M0
+                elif wtype == "float" and bits == 8:
+                    ldtype = "fp8_e4m3"
+                    storage_dt = "F8_E4M3"
+                    pack = 1
+                    scale_bits = 32.0
+                elif wtype == "int" and bits == 4:
+                    ldtype = "int4"
+                    storage_dt = "I32"
+                    pack = 8
+                    scale_bits = 16.0
+                elif wtype == "int" and bits == 8:
+                    ldtype = "int8"
+                    storage_dt = "I8"
+                    pack = 1
+                    scale_bits = 16.0
+                else:
+                    ldtype = f"{wtype}{bits}"
+                    storage_dt = "U8" if bits <= 8 else "I32"
+                    pack = max(1, int((storage_dtype_bytes(storage_dt) * 8) // bits))
+                    scale_bits = 16.0
+                return {
+                    "quant_method": f"compressed-tensors:{ldtype}",
+                    "logical_dtype": ldtype,
+                    "storage_dtype": storage_dt,
+                    "bits": float(bits),
+                    "pack_factor": pack,
+                    "group_size": int(group_size) if isinstance(group_size, int) and group_size > 0 else None,
+                    "scale_bits": scale_bits,
+                    "zero_bits": 0.0 if symmetric else float(bits),
+                    "group_name": gname,
+                }
+        return None
+
+    # MXFP4 (e.g. OpenAI gpt-oss / HF Mxfp4Config)
+    if method == "mxfp4":
+        return {
+            "quant_method": "mxfp4",
+            "logical_dtype": "mxfp4",
+            "storage_dtype": "U8",
+            "bits": 4.0,
+            "pack_factor": 2,
+            "group_size": int(quant_cfg.get("group_size") or 32),
+            "scale_bits": 8.0,  # E8M0 U8 scale per 32 elements
+            "zero_bits": 0.0,
+        }
+
+    # NVFP4 / FP4 / ModelOpt FP4
+    if method in ("fp4", "nvfp4", "modelopt") and ("fp4" in str(quant_cfg).lower() or method in ("fp4", "nvfp4")):
+        return {
+            "quant_method": method,
+            "logical_dtype": "nvfp4" if "nvfp4" in str(quant_cfg).lower() or method == "nvfp4" else "fp4",
+            "storage_dtype": "U8",
+            "bits": 4.0,
+            "pack_factor": 2,
+            "group_size": int(quant_cfg.get("group_size") or 16),
+            "scale_bits": 8.0,  # FP8_E4M3 per 16 elements
+            "zero_bits": 0.0,
+        }
+
+    # Fine-grained / FBGEMM / generic FP8 (DeepSeek-V3, Qwen3-FP8, Llama-FP8)
+    if method in ("fp8", "finegrained_fp8", "fbgemm_fp8", "fp_quant"):
+        block_size = quant_cfg.get("weight_block_size")
+        block_elems = None
+        if isinstance(block_size, (list, tuple)) and len(block_size) == 2:
+            block_elems = int(block_size[0]) * int(block_size[1])
+        return {
+            "quant_method": method,
+            "logical_dtype": "fp8_e4m3",
+            "storage_dtype": "F8_E4M3",
+            "bits": 8.0,
+            "pack_factor": 1,
+            "group_size": block_elems,
+            "scale_bits": 32.0 if block_elems else 0.0,
+            "zero_bits": 0.0,
+            "weight_block_size": list(block_size) if isinstance(block_size, (list, tuple)) else None,
+        }
+
+    # GPTQ / AWQ / Marlin (packed INT4/INT8 in I32)
+    if method in ("gptq", "awq", "gptq_marlin", "awq_marlin"):
+        bits = int(quant_cfg.get("bits") or 4)
+        group_size = int(quant_cfg.get("group_size") or 128)
+        sym = bool(quant_cfg.get("sym", method == "gptq"))
+        pack = max(1, 32 // bits)
+        return {
+            "quant_method": method,
+            "logical_dtype": f"int{bits}",
+            "storage_dtype": "I32",
+            "bits": float(bits),
+            "pack_factor": pack,
+            "group_size": group_size if group_size > 0 else None,
+            "scale_bits": 16.0,
+            "zero_bits": 0.0 if sym else float(bits),
+        }
+
+    # BitsAndBytes 4-bit / 8-bit
+    if method == "bitsandbytes":
+        if quant_cfg.get("load_in_4bit"):
+            qtype = str(quant_cfg.get("bnb_4bit_quant_type") or "nf4").lower()
+            return {
+                "quant_method": "bitsandbytes",
+                "logical_dtype": qtype,
+                "storage_dtype": "U8",
+                "bits": 4.0,
+                "pack_factor": 2,
+                "group_size": 64,
+                "scale_bits": 8.0 if quant_cfg.get("bnb_4bit_use_double_quant") else 32.0,
+                "zero_bits": 0.0,
+            }
+        if quant_cfg.get("load_in_8bit"):
+            return {
+                "quant_method": "bitsandbytes",
+                "logical_dtype": "int8",
+                "storage_dtype": "I8",
+                "bits": 8.0,
+                "pack_factor": 1,
+                "group_size": None,
+                "scale_bits": 0.0,
+                "zero_bits": 0.0,
+            }
+
+    # Skip embeddings/lm_head by default if not explicitly matched above
+    if leaf in ("embed_tokens", "lm_head"):
+        return None
+    return None
+
+
+def resolve_param_storage(
+    param_name: str,
+    logical_shape: list[int],
+    meta_dtype: str,
+    ckpt_meta: CheckpointMetadata,
+    config_dtype: str | None = None,
+    quant_cfg: dict[str, Any] | None = None,
+) -> ResolvedParamStorage:
+    """Resolve authentic logical & packed storage dtype, shape, and exact bytes for one parameter."""
+    num_params = int(math.prod(logical_shape)) if logical_shape else 0
+    q_cfg = quant_cfg or ckpt_meta.summary.quantization
+    q_rule = _extract_quant_rule_for_param(param_name, logical_shape, q_cfg)
+
+    tmeta, match_tag = ckpt_meta.lookup_packed_primary(param_name)
+    aux_tensors = ckpt_meta.lookup_aux_tensors(param_name, primary_name=tmeta.name if tmeta else None)
+    shard = tmeta.shard if tmeta else ckpt_meta.lookup_shard(param_name)
+
+    # Case 1: Ground-truth safetensors header exists for this parameter!
+    if tmeta is not None:
+        storage_dtype = tmeta.dtype
+        storage_shape = list(tmeta.shape)
+        storage_numel = int(math.prod(storage_shape)) if storage_shape else 0
+        s_elem_bytes = storage_dtype_bytes(storage_dtype)
+        primary_bytes = tmeta.byte_size if tmeta.byte_size > 0 else int(storage_numel * s_elem_bytes)
+        aux_bytes = sum(a.byte_size for a in aux_tensors)
+        total_bytes = primary_bytes + aux_bytes
+
+        # Infer exact pack_factor directly from logical_numel / storage_numel when packed
+        pack_factor = 1
+        if storage_numel > 0 and num_params > storage_numel and num_params % storage_numel == 0:
+            pack_factor = num_params // storage_numel
+        elif q_rule and match_tag != "direct" and q_rule["pack_factor"] > 1:
+            pack_factor = int(q_rule["pack_factor"])
+
+        bits_per_elem = (s_elem_bytes * 8.0) / float(pack_factor)
+
+        # Determine logical dtype from quant_rule + header clues
+        if q_rule and (pack_factor > 1 or storage_dtype in ("U8", "I32", "U32", "F8_E4M3", "F8_E5M2", "I8")):
+            logical_dtype = str(q_rule["logical_dtype"])
+            quant_method = str(q_rule["quant_method"])
+            group_size = q_rule.get("group_size")
+        elif pack_factor == 2 and storage_dtype == "U8":
+            # Sub-byte 4-bit packed in U8 even without quant_config
+            has_e8m0_scales = any(a.dtype == "U8" and a.role == "scale" for a in aux_tensors)
+            has_fp8_scales = any(a.dtype in ("F8_E4M3", "F8_E5M2") and a.role == "scale" for a in aux_tensors)
+            if has_e8m0_scales or match_tag == "blocks":
+                logical_dtype = "mxfp4"
+                quant_method = "mxfp4"
+                group_size = 32
+            elif has_fp8_scales:
+                logical_dtype = "nvfp4"
+                quant_method = "nvfp4"
+                group_size = 16
+            else:
+                logical_dtype = "int4" if any(a.role == "zero_point" for a in aux_tensors) else "fp4"
+                quant_method = "packed_u8_4bit"
+                group_size = None
+        elif pack_factor == 8 and storage_dtype in ("I32", "U32"):
+            logical_dtype = "int4"
+            quant_method = "packed_i32_int4"
+            group_size = None
+        elif pack_factor == 4 and storage_dtype in ("I32", "U32"):
+            logical_dtype = "int8"
+            quant_method = "packed_i32_int8"
+            group_size = None
+        else:
+            logical_dtype = STORAGE_TO_LOGICAL_DTYPE.get(storage_dtype, storage_dtype.lower())
+            quant_method = q_rule["quant_method"] if (q_rule and storage_dtype in ("F8_E4M3", "F8_E5M2")) else None
+            group_size = q_rule.get("group_size") if quant_method else None
+
+        # Infer group_size from scale tensor if not known yet
+        if group_size is None and num_params > 0:
+            for a in aux_tensors:
+                if a.role in ("scale", "scale_inv") and a.shape:
+                    a_numel = int(math.prod(a.shape))
+                    if a_numel > 0 and num_params % a_numel == 0:
+                        g = num_params // a_numel
+                        if 8 <= g <= 65536:
+                            group_size = g
+                            break
+
+        eff_bits = (total_bytes * 8.0 / num_params) if num_params > 0 else bits_per_elem
+        return ResolvedParamStorage(
+            logical_dtype=logical_dtype,
+            storage_dtype=storage_dtype,
+            storage_shape=storage_shape,
+            pack_factor=pack_factor,
+            bits_per_elem=bits_per_elem,
+            effective_bits_per_elem=round(eff_bits, 4),
+            group_size=group_size,
+            quant_method=quant_method,
+            dtype_source="checkpoint",
+            checkpoint_dtype=storage_dtype,
+            shard=shard,
+            byte_size=primary_bytes,
+            aux_bytes=aux_bytes,
+            total_bytes=total_bytes,
+            aux_tensors=aux_tensors,
+            quant_meta={
+                "match_tag": match_tag,
+                "primary_tensor": tmeta.name,
+                **({} if not q_rule else {"rule": q_rule}),
+            },
+        )
+
+    # Case 2: No safetensors header for this param, but quantization_config specifies packing/dtype!
+    if q_rule is not None:
+        pack = int(q_rule["pack_factor"])
+        bits = float(q_rule["bits"])
+        storage_dtype = str(q_rule["storage_dtype"])
+        storage_shape = list(logical_shape)
+        if pack > 1 and storage_shape and storage_shape[-1] % pack == 0:
+            storage_shape[-1] = storage_shape[-1] // pack
+        primary_bytes = int(math.ceil(num_params * bits / 8.0))
+        group_size = q_rule.get("group_size")
+        scale_bits = float(q_rule.get("scale_bits") or 0.0)
+        zero_bits = float(q_rule.get("zero_bits") or 0.0)
+        aux_bytes = 0
+        if group_size and group_size > 0 and (scale_bits > 0 or zero_bits > 0):
+            num_groups = math.ceil(num_params / float(group_size))
+            aux_bytes = int(math.ceil(num_groups * (scale_bits + zero_bits) / 8.0))
+        total_bytes = primary_bytes + aux_bytes
+        eff_bits = (total_bytes * 8.0 / num_params) if num_params > 0 else bits
+        return ResolvedParamStorage(
+            logical_dtype=str(q_rule["logical_dtype"]),
+            storage_dtype=storage_dtype,
+            storage_shape=storage_shape,
+            pack_factor=pack,
+            bits_per_elem=bits,
+            effective_bits_per_elem=round(eff_bits, 4),
+            group_size=group_size,
+            quant_method=str(q_rule["quant_method"]),
+            dtype_source="quant_config",
+            checkpoint_dtype=None,
+            shard=shard,
+            byte_size=primary_bytes,
+            aux_bytes=aux_bytes,
+            total_bytes=total_bytes,
+            aux_tensors=[],
+            quant_meta={"rule": q_rule},
+        )
+
+    # Case 3: Unquantized parameter -> use config_dtype if declared, else meta_dtype
+    if config_dtype:
+        norm_dt = normalize_torch_dtype_str(config_dtype)
+        # Keep norm weights or explicit meta_dtype if config_dtype wasn't set
+        storage_dtype = TORCH_TO_STORAGE_DTYPE.get(norm_dt, "BF16")
+        elem_bytes = storage_dtype_bytes(storage_dtype)
+        total_bytes = int(num_params * elem_bytes)
+        return ResolvedParamStorage(
+            logical_dtype=norm_dt,
+            storage_dtype=storage_dtype,
+            storage_shape=list(logical_shape),
+            pack_factor=1,
+            bits_per_elem=elem_bytes * 8.0,
+            effective_bits_per_elem=elem_bytes * 8.0,
+            group_size=None,
+            quant_method=None,
+            dtype_source="config_dtype",
+            checkpoint_dtype=None,
+            shard=shard,
+            byte_size=total_bytes,
+            aux_bytes=0,
+            total_bytes=total_bytes,
+        )
+
+    norm_meta = normalize_torch_dtype_str(meta_dtype)
+    storage_dtype = TORCH_TO_STORAGE_DTYPE.get(norm_meta, "F32")
+    elem_bytes = storage_dtype_bytes(storage_dtype)
+    total_bytes = int(num_params * elem_bytes)
+    return ResolvedParamStorage(
+        logical_dtype=norm_meta,
+        storage_dtype=storage_dtype,
+        storage_shape=list(logical_shape),
+        pack_factor=1,
+        bits_per_elem=elem_bytes * 8.0,
+        effective_bits_per_elem=elem_bytes * 8.0,
+        group_size=None,
+        quant_method=None,
+        dtype_source="meta_default",
+        checkpoint_dtype=None,
+        shard=shard,
+        byte_size=total_bytes,
+        aux_bytes=0,
+        total_bytes=total_bytes,
+    )
 
 
 def _parse_safetensors_header_bytes(header_bytes: bytes, shard: str) -> dict[str, TensorMeta]:
@@ -241,7 +839,6 @@ def load_hub_checkpoint_metadata(
 
     try:
         with httpx.Client(follow_redirects=True, timeout=12.0) as client:
-            # 1. Try sharded index first
             idx_url = hf_hub_url(repo_id=repo_id, filename="model.safetensors.index.json", revision=revision)
             r_idx = client.get(idx_url, headers=headers)
             if r_idx.status_code == 200:
@@ -249,8 +846,12 @@ def load_hub_checkpoint_metadata(
                 meta.weight_map = dict(idx.get("weight_map", {}))
                 total_size_hint = int(idx.get("metadata", {}).get("total_size", 0) or 0)
                 unique_shards = sorted(set(meta.weight_map.values()))
-                # Probe representative shards (first N + last shard which often holds lm_head)
-                shards_to_probe = unique_shards[:max_shards_to_probe]
+                # Probe representative shards covering layers 0..3, middle, and final (lm_head)
+                shards_to_probe = list(unique_shards[:max_shards_to_probe])
+                if len(unique_shards) > max_shards_to_probe:
+                    mid = unique_shards[len(unique_shards) // 2]
+                    if mid not in shards_to_probe:
+                        shards_to_probe.append(mid)
                 if unique_shards and unique_shards[-1] not in shards_to_probe:
                     shards_to_probe.append(unique_shards[-1])
                 for shard in shards_to_probe:
@@ -258,7 +859,6 @@ def load_hub_checkpoint_metadata(
                         read_remote_safetensors_header(repo_id, shard, revision=revision, client=client)
                     )
             else:
-                # 2. Try single model.safetensors
                 parsed = read_remote_safetensors_header(
                     repo_id, "model.safetensors", revision=revision, client=client
                 )

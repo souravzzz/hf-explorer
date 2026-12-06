@@ -9,8 +9,8 @@ import {
 } from '@codemirror/view';
 import { python } from '@codemirror/lang-python';
 import { defaultHighlightStyle, syntaxHighlighting } from '@codemirror/language';
-import { FileCode2 } from 'lucide-react';
-import type { ModelIR, WhatIfState } from '../types/ir';
+import { ChevronRight, FileCode2 } from 'lucide-react';
+import type { ModelIR, SourceRef, WhatIfState } from '../types/ir';
 import { evalSymbolicShape } from '../lib/metricsEval';
 
 interface CodePaneProps {
@@ -18,10 +18,12 @@ interface CodePaneProps {
   activeFile: string;
   onSelectFile: (fileId: string) => void;
   highlightedLines: Set<number>;
+  callChain: SourceRef[];
   scrollToLine: number | null;
   scrollNonce: number;
   whatIf: WhatIfState;
-  onClickLine: (fileId: string, lineNumber: number) => void;
+  onClickLine: (fileId: string, lineNumber: number, colOffset?: number) => void;
+  onJumpToRef: (ref: SourceRef) => void;
 }
 
 class ShapeGhostWidget extends WidgetType {
@@ -95,17 +97,18 @@ export const CodePane: React.FC<CodePaneProps> = ({
   activeFile,
   onSelectFile,
   highlightedLines,
+  callChain,
   scrollToLine,
   scrollNonce,
   whatIf,
   onClickLine,
+  onJumpToRef,
 }) => {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const viewRef = useRef<EditorView | null>(null);
   const onClickLineRef = useRef(onClickLine);
   const activeFileRef = useRef(activeFile);
   onClickLineRef.current = onClickLine;
-  activeFileRef.current = activeFile;
 
   const sourceFiles = useMemo(() => {
     return Object.values(ir.sources).sort((a, b) =>
@@ -114,8 +117,9 @@ export const CodePane: React.FC<CodePaneProps> = ({
   }, [ir.sources]);
 
   const currentSource = ir.sources[activeFile] || sourceFiles[0] || null;
+  activeFileRef.current = currentSource?.file_id || activeFile;
 
-  // Build live ghost shape annotations per line for the active file (recomputed when WhatIf changes!)
+  // Build live ghost shape annotations per line for the active file
   const { ghosts, clickableLines } = useMemo(() => {
     const gMap = new Map<number, string>();
     const clickSet = new Set<number>();
@@ -130,19 +134,13 @@ export const CodePane: React.FC<CodePaneProps> = ({
       if (!Number.isFinite(ln)) continue;
       clickSet.add(ln);
 
-      // Live recompute shape from the first referenced node that has outputs
       let liveShape: string | null = null;
       for (const nid of ann.node_ids) {
         const node = nodesById.get(nid);
         if (node?.outputs?.length) {
-          const s = evalSymbolicShape(
-            node.outputs[0],
-            whatIf,
-            ir.model.batch_size,
-            ir.model.seq_len
-          );
+          const s = evalSymbolicShape(node.outputs[0], whatIf);
           if (s) {
-            liveShape = s;
+            liveShape = `${s} ${node.outputs[0].dtype}`;
             break;
           }
         }
@@ -166,7 +164,8 @@ export const CodePane: React.FC<CodePaneProps> = ({
         const pos = view.posAtCoords({ x: event.clientX, y: event.clientY });
         if (pos == null) return false;
         const line = view.state.doc.lineAt(pos);
-        onClickLineRef.current(activeFileRef.current, line.number);
+        const colOffset = pos - line.from;
+        onClickLineRef.current(activeFileRef.current, line.number, colOffset);
         return false;
       },
     });
@@ -209,7 +208,7 @@ export const CodePane: React.FC<CodePaneProps> = ({
     });
   }, [highlightedLines, ghosts, clickableLines, currentSource?.file_id]);
 
-  // Scroll to synced line when node is clicked in diagram
+  // Scroll to synced line when node is clicked in diagram or breadcrumb jumped
   useEffect(() => {
     const view = viewRef.current;
     if (!view || scrollToLine == null) return;
@@ -249,6 +248,40 @@ export const CodePane: React.FC<CodePaneProps> = ({
           Click line to sync
         </span>
       </div>
+
+      {/* Multi-file Call-Stack Breadcrumb Bar (e.g. modeling_deepseek_v3.py:219 -> moe.py:415) */}
+      {callChain.length >= 2 && (
+        <div
+          data-testid="call-chain-bar"
+          className="px-2.5 py-1 border-b border-[var(--border-hairline)] bg-[#f8fafc] flex items-center gap-1 overflow-x-auto text-[11px] font-mono-code shrink-0"
+        >
+          <span className="text-[10px] uppercase tracking-wider text-[var(--ink-muted)] mr-1 shrink-0">
+            Stack:
+          </span>
+          {callChain.map((ref, idx) => {
+            const isActive =
+              ref.file === currentSource?.file_id && highlightedLines.has(ref.start_line);
+            return (
+              <React.Fragment key={`${ref.file}:${ref.start_line}:${idx}`}>
+                {idx > 0 && <ChevronRight className="w-3 h-3 text-[var(--ink-muted)] shrink-0" />}
+                <button
+                  type="button"
+                  onClick={() => onJumpToRef(ref)}
+                  className={`px-1.5 py-0.5 rounded transition-colors shrink-0 ${
+                    isActive
+                      ? 'bg-[#fef3c7] text-[#92400e] border border-[#f59e0b]/40 font-medium'
+                      : 'hover:bg-[var(--bg-subtle)] text-[var(--ink-secondary)]'
+                  }`}
+                  title={`${ref.file}:${ref.start_line} (${ref.symbol || ref.role})`}
+                >
+                  {ref.file}:{ref.start_line}
+                  {ref.symbol ? ` · ${ref.symbol}` : ''}
+                </button>
+              </React.Fragment>
+            );
+          })}
+        </div>
+      )}
 
       {/* CodeMirror Host */}
       <div ref={hostRef} className="flex-1 overflow-hidden" />

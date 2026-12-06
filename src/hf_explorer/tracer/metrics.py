@@ -1,28 +1,23 @@
-"""Parameter, FLOPs, KV-cache, and symbolic axis computation for HF X-Ray nodes."""
+"""Parameter, packed-storage, op-derived FLOPs, KV/state, and dual-probe symbolic axis computation."""
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
 import torch
 
-from ..safetensors_meta import DTYPE_BYTES, CheckpointMetadata
-from ..schema import NamedAxis, NodeMetrics, ParameterInfo
+from ..safetensors_meta import (
+    CheckpointMetadata,
+    normalize_torch_dtype_str,
+    resolve_param_storage,
+    storage_dtype_bytes,
+)
+from ..schema import GemmSpec, NamedAxis, NodeMetrics, ParameterInfo, TensorSpec
 
 
 def _dtype_bytes(dtype_str: str) -> float:
-    up = dtype_str.upper().replace("TORCH.", "")
-    if up in DTYPE_BYTES:
-        return DTYPE_BYTES[up]
-    if "FLOAT32" in up or "INT32" in up:
-        return 4.0
-    if "FLOAT16" in up or "BFLOAT16" in up or "INT16" in up:
-        return 2.0
-    if "FLOAT64" in up or "INT64" in up:
-        return 8.0
-    if "8" in up:
-        return 1.0
-    return 2.0
+    return storage_dtype_bytes(dtype_str)
 
 
 def extract_named_axes(config: Any, batch_size: int, seq_len: int) -> list[NamedAxis]:
@@ -47,6 +42,7 @@ def extract_named_axes(config: Any, batch_size: int, seq_len: int) -> list[Named
         or getattr(text_cfg, "n_routed_experts", None)
     )
     top_k = getattr(text_cfg, "num_experts_per_tok", None)
+    kv_lora = getattr(text_cfg, "kv_lora_rank", None)
 
     for sym, label, val in [
         ("V", "vocab", vocab),
@@ -54,6 +50,7 @@ def extract_named_axes(config: Any, batch_size: int, seq_len: int) -> list[Named
         ("H", "heads", heads),
         ("Hkv", "kv_heads", kv_heads if kv_heads and kv_heads != heads else None),
         ("Dh", "head_dim", head_dim),
+        ("Rkv", "kv_lora_rank", kv_lora),
         ("F", "ffn_dim", inter),
         ("Fe", "expert_dim", moe_inter),
         ("E", "experts", n_experts),
@@ -64,16 +61,25 @@ def extract_named_axes(config: Any, batch_size: int, seq_len: int) -> list[Named
     return axes
 
 
-def infer_symbolic_shape(
-    shape: list[int],
-    batch_size: int,
-    seq_len: int,
+def solve_symbolic_shape_dual(
+    shape1: list[int],
+    shape2: list[int] | None,
+    b1: int,
+    s1: int,
+    b2: int,
+    s2: int,
     config: Any,
-    decoder_seq_len: int | None = None,
+    sdec1: int | None = None,
+    sdec2: int | None = None,
+    context_family: str | None = None,
 ) -> list[str | int]:
-    """Map concrete traced tensor dimensions to readable symbolic axes (B, S, V, D, etc.)."""
-    if not shape:
+    """Derive exact symbolic dimensions by comparing two distinct prime-sized traces `(B1,S1)` vs `(B2,S2)`.
+
+    Eliminates value-collision bugs (e.g. `H=16 == seq_len=16` or `Dh=256 == E=256`).
+    """
+    if not shape1:
         return []
+
     text_cfg = getattr(config, "text_config", None) or config
     vocab = getattr(text_cfg, "vocab_size", None)
     hidden = getattr(text_cfg, "hidden_size", None) or getattr(text_cfg, "n_embd", None) or getattr(text_cfg, "d_model", None)
@@ -88,29 +94,180 @@ def infer_symbolic_shape(
         or getattr(text_cfg, "n_routed_experts", None)
     )
 
+    def label_constant(dim: int, idx: int, rank: int) -> str | int:
+        if vocab and dim == vocab:
+            return f"V({dim})"
+        if hidden and dim == hidden and idx == rank - 1:
+            return f"D({dim})"
+        # Only label E(experts) in MoE context or when dim doesn't collide with head_dim/hidden
+        if (
+            n_experts
+            and dim == n_experts
+            and idx == rank - 1
+            and (context_family == "moe" or (dim != head_dim and dim != hidden))
+        ):
+            return f"E({dim})"
+        if head_dim and dim == head_dim and rank >= 4 and idx == rank - 1:
+            return f"Dh({dim})"
+        if heads and dim == heads and rank >= 4 and idx in (1, 2):
+            return f"H({dim})"
+        if kv_heads and kv_heads != heads and dim == kv_heads and rank >= 4 and idx in (1, 2):
+            return f"Hkv({dim})"
+        return dim
+
+    has_pair = shape2 is not None and len(shape2) == len(shape1)
+    rank = len(shape1)
     out: list[str | int] = []
-    for idx, dim in enumerate(shape):
-        if idx == 0 and dim == batch_size and len(shape) >= 2:
-            out.append("B")
-        elif dim == seq_len and idx in (1, 2, 3) and seq_len != hidden and seq_len != head_dim:
-            out.append("S")
-        elif decoder_seq_len and dim == decoder_seq_len and idx in (1, 2, 3) and decoder_seq_len != seq_len:
-            out.append("S_dec")
-        elif vocab and dim == vocab:
-            out.append(f"V({dim})")
-        elif hidden and dim == hidden and idx == len(shape) - 1:
-            out.append(f"D({dim})")
-        elif n_experts and dim == n_experts and idx == len(shape) - 1:
-            out.append(f"E({dim})")
-        elif head_dim and dim == head_dim and len(shape) >= 4 and idx == len(shape) - 1:
-            out.append(f"Dh({dim})")
-        elif heads and dim == heads and len(shape) >= 4 and idx in (1, 2):
-            out.append(f"H({dim})")
-        elif kv_heads and dim == kv_heads and len(shape) >= 4 and idx in (1, 2):
-            out.append(f"Hkv({dim})")
+
+    for idx, d1 in enumerate(shape1):
+        if has_pair:
+            d2 = shape2[idx]  # type: ignore[index]
+            if d1 == d2:
+                out.append(label_constant(d1, idx, rank))
+                continue
+            # Dynamic dimension! Solve exact relation to (B, S, S_dec)
+            if d1 == b1 and d2 == b2:
+                out.append("B")
+            elif d1 == s1 and d2 == s2:
+                out.append("S")
+            elif sdec1 and sdec2 and d1 == sdec1 and d2 == sdec2:
+                out.append("S_dec")
+            elif d1 == b1 * s1 and d2 == b2 * s2:
+                out.append("B*S")
+            elif sdec1 and sdec2 and d1 == b1 * sdec1 and d2 == b2 * sdec2:
+                out.append("B*S_dec")
+            elif (
+                b1 * s1 > 0
+                and d1 % (b1 * s1) == 0
+                and d2 % (b2 * s2) == 0
+                and (d1 // (b1 * s1)) == (d2 // (b2 * s2))
+            ):
+                k = d1 // (b1 * s1)
+                out.append(f"B*S*{k}")
+            elif b1 > 0 and d1 % b1 == 0 and d2 % b2 == 0 and (d1 // b1) == (d2 // b2):
+                k = d1 // b1
+                out.append(f"B*{k}")
+            elif s1 > 0 and d1 % s1 == 0 and d2 % s2 == 0 and (d1 // s1) == (d2 // s2):
+                k = d1 // s1
+                out.append(f"S*{k}")
+            elif (d2 - d1) == (s2 - s1):
+                offset = d1 - s1
+                out.append(f"S+{offset}" if offset > 0 else f"S{offset}")
+            else:
+                # Check common chunk-padded sequence lengths (e.g. DeltaNet chunk=64)
+                matched_chunk = False
+                for chunk in (32, 64, 128, 256):
+                    if d1 == math.ceil(s1 / chunk) * chunk and d2 == math.ceil(s2 / chunk) * chunk:
+                        out.append(f"pad(S,{chunk})")
+                        matched_chunk = True
+                        break
+                    if d1 == math.ceil(s1 / chunk) and d2 == math.ceil(s2 / chunk):
+                        out.append(f"ceil(S/{chunk})")
+                        matched_chunk = True
+                        break
+                if not matched_chunk:
+                    out.append(d1)
         else:
-            out.append(dim)
+            # Single-probe fallback (safe against common collisions)
+            if idx == 0 and d1 == b1 and rank >= 2 and b1 != head_dim:
+                out.append("B")
+            elif d1 == s1 and idx in (1, 2, 3) and s1 not in (hidden, head_dim, heads, kv_heads):
+                out.append("S")
+            elif sdec1 and d1 == sdec1 and idx in (1, 2, 3) and sdec1 not in (s1, hidden, head_dim, heads):
+                out.append("S_dec")
+            elif d1 == b1 * s1 and rank == 2 and idx == 0 and b1 * s1 not in (hidden, head_dim):
+                out.append("B*S")
+            else:
+                out.append(label_constant(d1, idx, rank))
     return out
+
+
+def eval_concrete_shape(
+    sym_shape: list[str | int],
+    fallback_shape: list[int],
+    batch_size: int,
+    seq_len: int,
+    decoder_seq_len: int | None = None,
+) -> list[int]:
+    """Evaluate symbolic shape at requested `(batch_size, seq_len)`."""
+    if not sym_shape:
+        return list(fallback_shape)
+    s_dec = decoder_seq_len if decoder_seq_len is not None else max(1, seq_len // 2)
+    out: list[int] = []
+    for i, s in enumerate(sym_shape):
+        fb = fallback_shape[i] if i < len(fallback_shape) else 1
+        if isinstance(s, int):
+            out.append(s)
+        elif s == "B":
+            out.append(batch_size)
+        elif s == "S":
+            out.append(seq_len)
+        elif s == "S_dec":
+            out.append(s_dec)
+        elif s == "B*S":
+            out.append(batch_size * seq_len)
+        elif s == "B*S_dec":
+            out.append(batch_size * s_dec)
+        elif s.startswith("B*S*"):
+            try:
+                out.append(batch_size * seq_len * int(s[4:]))
+            except ValueError:
+                out.append(fb)
+        elif s.startswith("B*"):
+            try:
+                out.append(batch_size * int(s[2:]))
+            except ValueError:
+                out.append(fb)
+        elif s.startswith("S*"):
+            try:
+                out.append(seq_len * int(s[2:]))
+            except ValueError:
+                out.append(fb)
+        elif s.startswith("S+"):
+            try:
+                out.append(seq_len + int(s[2:]))
+            except ValueError:
+                out.append(fb)
+        elif s.startswith("pad(S,") and s.endswith(")"):
+            try:
+                c = int(s[6:-1])
+                out.append(math.ceil(seq_len / c) * c)
+            except ValueError:
+                out.append(fb)
+        elif s.startswith("ceil(S/") and s.endswith(")"):
+            try:
+                c = int(s[7:-1])
+                out.append(math.ceil(seq_len / c))
+            except ValueError:
+                out.append(fb)
+        elif "(" in s and s.endswith(")"):
+            try:
+                out.append(int(s.split("(")[1][:-1]))
+            except ValueError:
+                out.append(fb)
+        else:
+            out.append(fb)
+    return out
+
+
+def infer_symbolic_shape(
+    shape: list[int],
+    batch_size: int,
+    seq_len: int,
+    config: Any,
+    decoder_seq_len: int | None = None,
+) -> list[str | int]:
+    return solve_symbolic_shape_dual(
+        shape1=shape,
+        shape2=None,
+        b1=batch_size,
+        s1=seq_len,
+        b2=batch_size,
+        s2=seq_len,
+        config=config,
+        sdec1=decoder_seq_len,
+        sdec2=decoder_seq_len,
+    )
 
 
 def format_shape_comment(shape: list[int], sym_shape: list[str | int]) -> str:
@@ -128,36 +285,77 @@ def collect_direct_parameters(
     module_path: str,
     tied_canonical: dict[int, str],
     ckpt_meta: CheckpointMetadata,
+    config_dtype: str | None = None,
+    quant_cfg: dict[str, Any] | None = None,
 ) -> list[ParameterInfo]:
     params: list[ParameterInfo] = []
     for pname, p in mod.named_parameters(recurse=False):
         full_name = f"{module_path}.{pname}" if module_path else pname
-        meta_dtype = str(p.dtype).replace("torch.", "")
+        meta_dtype = normalize_torch_dtype_str(p.dtype)
+        logical_shape = list(p.shape)
         n_params = int(p.numel())
         canon = tied_canonical.get(id(p))
         tied_to = canon if (canon and canon != full_name) else None
 
-        tmeta = ckpt_meta.lookup(full_name)
-        shard = tmeta.shard if tmeta else ckpt_meta.lookup_shard(full_name)
-        ckpt_dtype = tmeta.dtype if tmeta else None
-        byte_size = (
-            tmeta.byte_size
-            if (tmeta and tmeta.byte_size)
-            else int(n_params * _dtype_bytes(ckpt_dtype or meta_dtype))
+        # For tied weights, resolve storage against the canonical checkpoint tensor name too
+        lookup_name = tied_to if (tied_to and ckpt_meta.lookup_packed_primary(full_name)[0] is None) else full_name
+        resolved = resolve_param_storage(
+            param_name=lookup_name,
+            logical_shape=logical_shape,
+            meta_dtype=meta_dtype,
+            ckpt_meta=ckpt_meta,
+            config_dtype=config_dtype,
+            quant_cfg=quant_cfg,
         )
         params.append(
             ParameterInfo(
                 name=full_name,
-                shape=list(p.shape),
+                shape=logical_shape,
                 num_params=n_params,
                 meta_dtype=meta_dtype,
-                checkpoint_dtype=ckpt_dtype,
-                shard=shard,
-                byte_size=byte_size,
+                logical_dtype=resolved.logical_dtype,
+                storage_dtype=resolved.storage_dtype,
+                storage_shape=resolved.storage_shape,
+                pack_factor=resolved.pack_factor,
+                bits_per_elem=resolved.bits_per_elem,
+                effective_bits_per_elem=resolved.effective_bits_per_elem,
+                group_size=resolved.group_size,
+                quant_method=resolved.quant_method,
+                dtype_source=resolved.dtype_source,
+                checkpoint_dtype=resolved.checkpoint_dtype,
+                shard=resolved.shard,
+                byte_size=resolved.byte_size,
+                aux_bytes=resolved.aux_bytes,
+                total_bytes=resolved.total_bytes,
+                aux_tensors=resolved.aux_tensors,
                 tied_to=tied_to,
+                quant_meta=resolved.quant_meta,
             )
         )
     return params
+
+
+def _activation_per_token(
+    outputs: list[TensorSpec],
+    trace_batch: int,
+    trace_seq: int,
+) -> tuple[int, int]:
+    """Compute output activation elements and bytes per token from traced output specs."""
+    denom = max(1, trace_batch * trace_seq)
+    elems = 0
+    nbytes = 0
+    for sp in outputs:
+        if not sp.shape:
+            continue
+        numel = int(math.prod(sp.shape))
+        # Normalize per token when tensor scales with B*S
+        if any(isinstance(s, str) and ("S" in s or "B" in s) for s in sp.sym_shape):
+            per_tok = max(1, round(numel / denom))
+        else:
+            per_tok = 0
+        elems += per_tok
+        nbytes += int(round(per_tok * _dtype_bytes(sp.dtype)))
+    return elems, nbytes
 
 
 def estimate_leaf_metrics(
@@ -166,10 +364,21 @@ def estimate_leaf_metrics(
     config: Any,
     family: str,
     is_moe_experts: bool = False,
+    task_archetype: str = "causal_lm",
+    outputs: list[TensorSpec] | None = None,
+    trace_batch: int = 1,
+    trace_seq: int = 16,
+    act_dtype: str = "bfloat16",
+    is_cross_attention: bool = False,
 ) -> NodeMetrics:
-    """Compute parameter counts, FLOPs/token, quadratic attention coeff, and KV bytes/token."""
+    """Compute HW-independent parameter, byte, op-derived FLOPs, KV/state, and GEMM metrics."""
+    # Owned storage (deduplicated for tied weights)
     total_params = sum(p.num_params for p in params if p.tied_to is None)
-    weight_bytes = sum(p.byte_size or 0 for p in params if p.tied_to is None)
+    weight_bytes = sum(p.total_bytes for p in params if p.tied_to is None)
+
+    # Executed compute & weight reads (includes tied weights like tied lm_head!)
+    exec_params = sum(p.num_params for p in params)
+    exec_bytes = sum(p.total_bytes for p in params)
 
     text_cfg = getattr(config, "text_config", None) or config
     n_experts = (
@@ -178,39 +387,262 @@ def estimate_leaf_metrics(
         or getattr(text_cfg, "n_routed_experts", None)
     )
     top_k = getattr(text_cfg, "num_experts_per_tok", None)
+    act_bytes_per_elem = _dtype_bytes(act_dtype)
 
     active_params = total_params
-    if is_moe_experts and n_experts and top_k and n_experts > 0:
-        active_params = int(round(total_params * (float(top_k) / float(n_experts))))
-
-    # Linear / Matmul / MoE expert FLOPs per token: ~2 * active_params (excluding embedding lookup & norms)
+    active_weight_bytes = exec_bytes
     flops_per_token = 0.0
-    if family in ("linear", "output", "moe", "ffn", "attention", "ssm"):
-        if mod is None or not isinstance(mod, torch.nn.Embedding):
-            flops_per_token = float(2 * active_params)
+    moe_total_expert_bytes = 0
+    moe_num_experts = 0
+    moe_top_k = 0
+    gemm_shapes: list[GemmSpec] = []
+
+    if mod is not None and isinstance(mod, torch.nn.Embedding):
+        # Embedding lookup: 0 FLOPs, reads 1 row (embedding_dim) per token
+        flops_per_token = 0.0
+        emb_dim = int(mod.embedding_dim)
+        p_w = next((p for p in params if p.name.endswith(".weight")), None)
+        elem_b = (p_w.effective_bits_per_elem / 8.0) if p_w else act_bytes_per_elem
+        active_weight_bytes = int(round(emb_dim * elem_b))
+    elif mod is not None and isinstance(mod, torch.nn.Linear):
+        in_f = int(mod.in_features)
+        out_f = int(mod.out_features)
+        flops_per_token = float(2 * in_f * out_f)
+        p_w = next((p for p in params if p.name.endswith(".weight")), None)
+        gemm_shapes.append(
+            GemmSpec(
+                op="linear",
+                m_expr="B*S",
+                k=in_f,
+                n=out_f,
+                dtype=p_w.logical_dtype if p_w else act_dtype,
+            )
+        )
+    elif mod is not None and type(mod).__name__.lower() == "conv1d" and hasattr(mod, "nx") and hasattr(mod, "nf"):
+        # GPT-2 Conv1D (dense linear projection)
+        in_f = int(mod.nx)
+        out_f = int(mod.nf)
+        flops_per_token = float(2 * in_f * out_f)
+        p_w = next((p for p in params if p.name.endswith(".weight")), None)
+        gemm_shapes.append(
+            GemmSpec(
+                op="conv1d_linear",
+                m_expr="B*S",
+                k=in_f,
+                n=out_f,
+                dtype=p_w.logical_dtype if p_w else act_dtype,
+            )
+        )
+    elif mod is not None and isinstance(mod, torch.nn.Conv1d):
+        in_c = int(mod.in_channels)
+        out_c = int(mod.out_channels)
+        k_sz = int(mod.kernel_size[0]) if isinstance(mod.kernel_size, tuple) else int(mod.kernel_size)
+        groups = max(1, int(mod.groups))
+        flops_per_token = float(2 * (in_c // groups) * out_c * k_sz)
+    elif is_moe_experts and n_experts and top_k and int(n_experts) > 0:
+        n_exp_i = int(n_experts)
+        top_k_i = int(top_k)
+        frac = float(top_k_i) / float(n_exp_i)
+        active_params = int(round(total_params * frac))
+        active_weight_bytes = int(round(exec_bytes * frac))
+        moe_total_expert_bytes = exec_bytes
+        moe_num_experts = n_exp_i
+        moe_top_k = top_k_i
+        # Exact FLOPs & GEMM shapes from 3D expert weight tensors (e.g. [E, 2*Fe, D] and [E, D, Fe])
+        gemm_flops = 0.0
+        for p in params:
+            if len(p.shape) == 3 and p.shape[0] == n_exp_i:
+                out_dim, in_dim = p.shape[1], p.shape[2]
+                gemm_flops += float(2 * top_k_i * out_dim * in_dim)
+                gemm_shapes.append(
+                    GemmSpec(
+                        op=f"grouped_mm ({p.name.split('.')[-1]})",
+                        m_expr=f"B*S*{top_k_i}",
+                        k=in_dim,
+                        n=out_dim,
+                        groups=n_exp_i,
+                        active_groups=top_k_i,
+                        dtype=p.logical_dtype,
+                    )
+                )
+        flops_per_token = gemm_flops if gemm_flops > 0 else float(2 * exec_params * frac)
+    elif family in ("linear", "output", "moe", "ffn", "attention", "ssm") and exec_params > 0:
+        # Custom parameterized compute module (e.g. router linear without nn.Linear wrapper)
+        for p in params:
+            if len(p.shape) == 2:
+                flops_per_token += float(2 * p.shape[0] * p.shape[1])
+                gemm_shapes.append(
+                    GemmSpec(
+                        op="matmul",
+                        m_expr="B*S",
+                        k=p.shape[1],
+                        n=p.shape[0],
+                        dtype=p.logical_dtype,
+                    )
+                )
 
     # Attention quadratic FLOPs & KV-cache footprint (attached on attention container modules)
     flops_quad = 0.0
+    kv_elems = 0
     kv_bytes = 0
+    kv_window: int | None = None
+    is_causal = not (task_archetype == "encoder" or is_cross_attention)
+
     if family == "attention" and mod is not None and not isinstance(mod, torch.nn.Linear):
-        heads = getattr(text_cfg, "num_attention_heads", None) or getattr(text_cfg, "n_head", None) or getattr(text_cfg, "num_heads", None)
+        heads = (
+            getattr(text_cfg, "num_attention_heads", None)
+            or getattr(text_cfg, "n_head", None)
+            or getattr(text_cfg, "num_heads", None)
+        )
         kv_heads = getattr(text_cfg, "num_key_value_heads", None) or heads
-        hidden = getattr(text_cfg, "hidden_size", None) or getattr(text_cfg, "n_embd", None) or getattr(text_cfg, "d_model", None)
+        hidden = (
+            getattr(text_cfg, "hidden_size", None)
+            or getattr(text_cfg, "n_embd", None)
+            or getattr(text_cfg, "d_model", None)
+        )
         head_dim = getattr(text_cfg, "head_dim", None) or getattr(text_cfg, "d_kv", None)
         if head_dim is None and hidden and heads:
             head_dim = int(hidden) // int(heads)
-        if heads and head_dim:
-            # Q@K^T (2*H*Dh*S^2) + attn@V (2*H*Dh*S^2) = 4 * H * Dh per token pair
+
+        kv_lora_rank = getattr(text_cfg, "kv_lora_rank", None)
+        qk_nope_dim = getattr(text_cfg, "qk_nope_head_dim", None)
+        qk_rope_dim = getattr(text_cfg, "qk_rope_head_dim", None)
+        v_head_dim = getattr(text_cfg, "v_head_dim", None)
+
+        if kv_lora_rank and heads:
+            # Multi-Head Latent Attention (DeepSeek-V2 / V3 / R1):
+            # Q@K^T uses (qk_nope + qk_rope), P@V uses v_head_dim
+            d_qk = int(qk_nope_dim or 0) + int(qk_rope_dim or 0) or int(head_dim or 128)
+            d_v = int(v_head_dim or head_dim or 128)
+            flops_quad = float(2 * int(heads) * (d_qk + d_v))
+            # Compressed MLA KV cache stores [kv_lora_rank + qk_rope_head_dim] per token per layer!
+            kv_elems = int(kv_lora_rank) + int(qk_rope_dim or 0)
+            kv_bytes = int(round(kv_elems * act_bytes_per_elem))
+        elif heads and head_dim:
             flops_quad = float(4 * int(heads) * int(head_dim))
-        if kv_heads and head_dim:
-            # K and V in bf16/fp16 (2 bytes each -> 2 * 2 * kv_heads * head_dim per token per layer)
-            kv_bytes = int(2 * 2 * int(kv_heads) * int(head_dim))
+            if kv_heads and not is_cross_attention:
+                kv_elems = int(2 * int(kv_heads) * int(head_dim))
+                kv_bytes = int(round(kv_elems * act_bytes_per_elem))
+
+        sw = getattr(mod, "sliding_window", None)
+        if sw is None and getattr(mod, "layer_type", None) == "sliding_attention":
+            sw = getattr(text_cfg, "sliding_window", None)
+        if sw is not None and int(sw) > 0:
+            kv_window = int(sw)
+
+    # Recurrent state bytes for SSM / Gated DeltaNet layers (O(1) per sequence, independent of S/KV)
+    state_bytes = 0
+    if family == "ssm" and mod is not None:
+        num_v_heads = getattr(mod, "num_v_heads", None) or getattr(text_cfg, "linear_num_value_heads", None)
+        head_k_dim = getattr(mod, "head_k_dim", None) or getattr(text_cfg, "linear_key_head_dim", None)
+        head_v_dim = getattr(mod, "head_v_dim", None) or getattr(text_cfg, "linear_value_head_dim", None)
+        conv_dim = getattr(mod, "conv_dim", None)
+        conv_k = getattr(mod, "conv_kernel_size", None) or getattr(text_cfg, "linear_conv_kernel_dim", None) or 4
+        if num_v_heads and head_k_dim and head_v_dim:
+            # Recurrent state S_t: [num_v_heads, head_k_dim, head_v_dim] in fp32/act dtype
+            state_elems = int(num_v_heads) * int(head_k_dim) * int(head_v_dim)
+            if conv_dim:
+                state_elems += int(conv_dim) * max(1, int(conv_k) - 1)
+            state_bytes = int(round(state_elems * act_bytes_per_elem))
+
+    act_elems, act_bytes = _activation_per_token(outputs or [], trace_batch, trace_seq)
 
     return NodeMetrics(
         total_params=total_params,
         active_params=active_params,
         flops_per_token=flops_per_token,
         flops_quadratic_coeff=flops_quad,
+        is_causal_attention=is_causal,
+        activation_elems_per_token=act_elems,
+        activation_bytes_per_token=act_bytes,
+        kv_elems_per_token=kv_elems,
         kv_bytes_per_token=kv_bytes,
+        kv_window_size=kv_window,
+        state_bytes_per_seq=state_bytes,
         weight_bytes=weight_bytes,
+        active_weight_bytes=active_weight_bytes,
+        moe_total_expert_bytes=moe_total_expert_bytes,
+        moe_num_experts=moe_num_experts,
+        moe_top_k=moe_top_k,
+        gemm_shapes=gemm_shapes,
+    )
+
+
+def estimate_op_metrics(
+    op_name: str,
+    all_in_shapes: list[tuple[list[int], str]],
+    outputs: list[TensorSpec],
+    trace_batch: int,
+    trace_seq: int,
+) -> NodeMetrics:
+    """Compute op-level GEMM specs, activation bytes, and per-op FLOPs for primitive tensor ops."""
+    act_elems, act_bytes = _activation_per_token(outputs, trace_batch, trace_seq)
+    op_low = op_name.lower()
+    gemm_shapes: list[GemmSpec] = []
+    flops_per_token = 0.0
+    denom = max(1, trace_batch * trace_seq)
+
+    if op_low in ("grouped_mm", "_grouped_mm") and len(all_in_shapes) >= 2:
+        a_sh, a_dt = all_in_shapes[0]
+        b_sh, b_dt = all_in_shapes[1]
+        if len(a_sh) == 2 and len(b_sh) == 3:
+            m_total, k_dim = a_sh[0], a_sh[1]
+            groups = b_sh[0]
+            # grouped_mm weight is [G, K, N]
+            n_dim = b_sh[2] if b_sh[1] == k_dim else b_sh[1]
+            k_eff = m_total // denom if (m_total % denom == 0 and m_total >= denom) else 1
+            m_expr = f"B*S*{k_eff}" if k_eff > 1 else "B*S"
+            flops_per_token = float(2 * (m_total / denom) * k_dim * n_dim)
+            gemm_shapes.append(
+                GemmSpec(
+                    op="grouped_mm",
+                    m_expr=m_expr,
+                    k=k_dim,
+                    n=n_dim,
+                    groups=groups,
+                    active_groups=k_eff,
+                    dtype=b_dt or a_dt,
+                )
+            )
+    elif op_low in ("matmul", "bmm", "mm") and len(all_in_shapes) >= 2:
+        a_sh, a_dt = all_in_shapes[0]
+        b_sh, _ = all_in_shapes[1]
+        if len(a_sh) >= 2 and len(b_sh) >= 2 and a_sh[-1] == b_sh[-2]:
+            m_dim, k_dim, n_dim = a_sh[-2], a_sh[-1], b_sh[-1]
+            batch_prod = int(math.prod(a_sh[:-2])) if len(a_sh) > 2 else 1
+            total_flops = 2.0 * batch_prod * m_dim * k_dim * n_dim
+            flops_per_token = total_flops / denom
+            gemm_shapes.append(
+                GemmSpec(
+                    op=op_low,
+                    m_expr=str(m_dim),
+                    k=k_dim,
+                    n=n_dim,
+                    groups=batch_prod,
+                    active_groups=batch_prod,
+                    dtype=a_dt,
+                )
+            )
+    elif op_low == "linear" and len(all_in_shapes) >= 2:
+        a_sh, _ = all_in_shapes[0]
+        w_sh, w_dt = all_in_shapes[1]
+        if len(a_sh) >= 2 and len(w_sh) == 2:
+            m_total = int(math.prod(a_sh[:-1]))
+            out_f, in_f = w_sh[0], w_sh[1]
+            flops_per_token = float(2 * (m_total / denom) * in_f * out_f)
+            gemm_shapes.append(
+                GemmSpec(
+                    op="linear",
+                    m_expr="B*S",
+                    k=in_f,
+                    n=out_f,
+                    dtype=w_dt,
+                )
+            )
+
+    return NodeMetrics(
+        flops_per_token=flops_per_token,
+        activation_elems_per_token=act_elems,
+        activation_bytes_per_token=act_bytes,
+        gemm_shapes=gemm_shapes,
     )

@@ -1,9 +1,10 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
-  LayoutDirection,
+  GraphEdge,
   ModelIR,
   OverlayMode,
   PresetSummary,
+  SourceRef,
   WhatIfState,
 } from './types/ir';
 import { WhatIfBar } from './components/WhatIfBar';
@@ -11,7 +12,7 @@ import { ModelPicker } from './components/ModelPicker';
 import { DiagramCanvas } from './components/DiagramCanvas';
 import { CodePane } from './components/CodePane';
 import { InspectorDrawer } from './components/InspectorDrawer';
-import { mapCodeLineToNode, mapNodeToCode } from './lib/sourceSync';
+import { getAncestorIds, mapCodeLineToNode, mapNodeToCode } from './lib/sourceSync';
 
 export const App: React.FC = () => {
   const [presets, setPresets] = useState<PresetSummary[]>([]);
@@ -20,12 +21,12 @@ export const App: React.FC = () => {
   const [error, setError] = useState<string | null>(null);
   const [pickerOpen, setPickerOpen] = useState(false);
 
-  // Diagram state
+  // Diagram state (permanently Top-Down execution order)
   const [expandedIds, setExpandedIds] = useState<Set<string>>(new Set());
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
+  const [selectedEdge, setSelectedEdge] = useState<GraphEdge | null>(null);
   const [focusOrigin, setFocusOrigin] = useState<'diagram' | 'code' | null>(null);
   const [rawOps, setRawOps] = useState(false);
-  const [direction, setDirection] = useState<LayoutDirection>('DOWN');
   const [overlay, setOverlay] = useState<OverlayMode>('family');
 
   // Code pane state
@@ -33,16 +34,15 @@ export const App: React.FC = () => {
   const [scrollToLine, setScrollToLine] = useState<number | null>(null);
   const [scrollNonce, setScrollNonce] = useState(0);
 
-  // Live Prefill / Decode What-If state
+  // Live Prefill / Decode What-If state (no global weight precision override!)
   const [whatIf, setWhatIf] = useState<WhatIfState>({
     execMode: 'prefill',
     batchSize: 1,
     seqLen: 4096,
     kvLen: 4096,
-    dtypeBytes: 2,
   });
 
-  // Draggable split pane ratio (percentage for left diagram pane)
+  // Draggable split pane ratio
   const [splitPct, setSplitPct] = useState(52);
   const draggingRef = useRef(false);
 
@@ -68,6 +68,7 @@ export const App: React.FC = () => {
       setIr(data);
       setExpandedIds(new Set());
       setSelectedNodeId(null);
+      setSelectedEdge(null);
       setFocusOrigin(null);
       const primary =
         Object.values(data.sources).find((s) => s.is_primary)?.file_id ||
@@ -82,7 +83,6 @@ export const App: React.FC = () => {
     }
   }, []);
 
-  // Bootstrap presets + initial model on mount
   useEffect(() => {
     (async () => {
       try {
@@ -103,7 +103,6 @@ export const App: React.FC = () => {
     })();
   }, [loadModel]);
 
-  // Split pane dragging
   useEffect(() => {
     const onMove = (e: MouseEvent) => {
       if (!draggingRef.current) return;
@@ -122,16 +121,21 @@ export const App: React.FC = () => {
     };
   }, []);
 
-  // Node -> Code sync
   const codeSync = useMemo(() => {
     if (!ir || !selectedNodeId) {
-      return { primaryFile: null, linesByFile: {} as Record<string, Set<number>>, scrollLine: null };
+      return {
+        primaryFile: null,
+        linesByFile: {} as Record<string, Set<number>>,
+        scrollLine: null,
+        callChain: [] as SourceRef[],
+      };
     }
     return mapNodeToCode(ir, selectedNodeId);
   }, [ir, selectedNodeId]);
 
   const handleSelectNodeFromDiagram = useCallback(
     (nodeId: string | null) => {
+      setSelectedEdge(null);
       setSelectedNodeId(nodeId);
       setFocusOrigin(nodeId ? 'diagram' : null);
       if (ir && nodeId) {
@@ -146,22 +150,66 @@ export const App: React.FC = () => {
     [ir]
   );
 
-  // Code -> Diagram sync (auto-expands every collapsed ancestor!)
-  const handleClickCodeLine = useCallback(
-    (fileId: string, lineNumber: number) => {
+  const handleSelectEdge = useCallback(
+    (edge: GraphEdge | null) => {
+      setSelectedEdge(edge);
+      if (edge) {
+        setSelectedNodeId(null);
+        setFocusOrigin(null);
+      }
+    },
+    []
+  );
+
+  // Jump to any node (e.g. from quick search `/` or edge Inspector), auto-expanding ancestors
+  const handleJumpToNode = useCallback(
+    (nodeId: string) => {
       if (!ir) return;
-      const hit = mapCodeLineToNode(ir, fileId, lineNumber, rawOps);
+      const nodesById = new Map(ir.nodes.map((n) => [n.id, n]));
+      const ancestors = getAncestorIds(nodesById, nodeId);
+      if (ancestors.length > 0) {
+        setExpandedIds((prev) => {
+          const next = new Set(prev);
+          for (const anc of ancestors) next.add(anc);
+          return next;
+        });
+      }
+      setSelectedEdge(null);
+      setSelectedNodeId(nodeId);
+      setFocusOrigin('code');
+      const mapped = mapNodeToCode(ir, nodeId);
+      if (mapped.primaryFile) setActiveFile(mapped.primaryFile);
+      if (mapped.scrollLine != null) {
+        setScrollToLine(mapped.scrollLine);
+        setScrollNonce((n) => n + 1);
+      }
+    },
+    [ir]
+  );
+
+  // Code -> Diagram sync (supports sub-line col_offset & cycling multi-op lines)
+  const handleClickCodeLine = useCallback(
+    (fileId: string, lineNumber: number, colOffset?: number) => {
+      if (!ir) return;
+      const hit = mapCodeLineToNode(ir, fileId, lineNumber, rawOps, colOffset, selectedNodeId);
       if (!hit) return;
       setExpandedIds((prev) => {
         const next = new Set(prev);
         for (const anc of hit.ancestorsToOpen) next.add(anc);
         return next;
       });
+      setSelectedEdge(null);
       setSelectedNodeId(hit.nodeId);
       setFocusOrigin('code');
     },
-    [ir, rawOps]
+    [ir, rawOps, selectedNodeId]
   );
+
+  const handleJumpToRef = useCallback((ref: SourceRef) => {
+    setActiveFile(ref.file);
+    setScrollToLine(ref.start_line);
+    setScrollNonce((n) => n + 1);
+  }, []);
 
   const handleToggleExpand = useCallback((nodeId: string) => {
     setExpandedIds((prev) => {
@@ -175,7 +223,15 @@ export const App: React.FC = () => {
     });
   }, []);
 
-  // Expand one level deeper at a time (keeps huge models navigable)
+  const handleCollapseContainer = useCallback((nodeId: string) => {
+    setExpandedIds((prev) => {
+      if (!prev.has(nodeId)) return prev;
+      const next = new Set(prev);
+      next.delete(nodeId);
+      return next;
+    });
+  }, []);
+
   const handleExpandOneLevel = useCallback(() => {
     if (!ir) return;
     setExpandedIds((prev) => {
@@ -215,8 +271,6 @@ export const App: React.FC = () => {
         onOverlayChange={setOverlay}
         rawOps={rawOps}
         onRawOpsChange={setRawOps}
-        direction={direction}
-        onDirectionChange={setDirection}
         onOpenPicker={() => setPickerOpen(true)}
       />
 
@@ -237,7 +291,7 @@ export const App: React.FC = () => {
       <main className="flex-1 flex min-h-0 overflow-hidden relative">
         {ir ? (
           <>
-            {/* Left Pane: Schematic SVG Canvas + Collapsible Diagnostic Inspector */}
+            {/* Left Pane: Schematic SVG Canvas + Diagnostic Inspector */}
             <section
               style={{ width: `${splitPct}%` }}
               className="h-full flex flex-col min-w-0 overflow-hidden"
@@ -247,13 +301,16 @@ export const App: React.FC = () => {
                   ir={ir}
                   expandedIds={expandedIds}
                   selectedNodeId={selectedNodeId}
+                  selectedEdge={selectedEdge}
                   focusOrigin={focusOrigin}
                   rawOps={rawOps}
-                  direction={direction}
                   overlay={overlay}
                   whatIf={whatIf}
                   onSelectNode={handleSelectNodeFromDiagram}
+                  onSelectEdge={handleSelectEdge}
+                  onJumpToNode={handleJumpToNode}
                   onToggleExpand={handleToggleExpand}
+                  onCollapseContainer={handleCollapseContainer}
                   onExpandAll={handleExpandOneLevel}
                   onCollapseAll={handleCollapseAll}
                 />
@@ -261,8 +318,13 @@ export const App: React.FC = () => {
               <InspectorDrawer
                 ir={ir}
                 node={selectedNode}
+                edge={selectedEdge}
                 whatIf={whatIf}
-                onClose={() => setSelectedNodeId(null)}
+                onSelectNode={handleJumpToNode}
+                onClose={() => {
+                  setSelectedNodeId(null);
+                  setSelectedEdge(null);
+                }}
               />
             </section>
 
@@ -288,10 +350,12 @@ export const App: React.FC = () => {
                 activeFile={activeFile}
                 onSelectFile={setActiveFile}
                 highlightedLines={highlightedLines}
+                callChain={codeSync.callChain}
                 scrollToLine={scrollToLine}
                 scrollNonce={scrollNonce}
                 whatIf={whatIf}
                 onClickLine={handleClickCodeLine}
+                onJumpToRef={handleJumpToRef}
               />
             </section>
           </>
@@ -301,7 +365,7 @@ export const App: React.FC = () => {
               {loading ? 'Tracing Hugging Face model on meta device…' : 'Select a Hugging Face model to inspect'}
             </div>
             <p className="text-xs text-[var(--ink-muted)]">
-              Zero weight downloads — traces shapes, repeats, FLOPs, and links directly to modeling_*.py.
+              Zero weight downloads — verified shapes, packed dtypes, FLOPs/Byte, and multi-file code sync.
             </p>
             {!loading && (
               <button

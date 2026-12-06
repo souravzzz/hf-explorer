@@ -1,47 +1,52 @@
-"""Semantic lifter: transforms RawTrace into a clean, hierarchical ByHand-inspired ModelIR.
+"""Semantic lifter: transforms RawTrace into a faithful, validated hierarchical ModelIR.
 
 Performs:
-1. Tied-weight detection across parameters (shared `id(param)`).
-2. Semantic classification (`family`, `visual_shape`, `glyph`, `badges`, `subtitle`).
-3. Plumbing op tagging (`is_plumbing=True`) so Clean View hides low-level shape/mask noise.
-4. Periodic & run-length repeat folding (`× N`) on ModuleLists (including hybrid 3:1 patterns
-   like Qwen4's `[Delta×3, Attn] × 9` and Ergo's `[Local×3, Global] × 15`).
-5. Bottom-up metric aggregation (total/active params, FLOPs, KV-cache bytes) and
-   per-line code index construction for bi-directional CodeMirror <-> SVG sync.
+1. Dual-probe symbolic shape inference (collision-free `B`, `S`, `B*S`, `B*S*K`, constants).
+2. Authentic per-parameter quantization/packing resolution (MXFP4/NVFP4 U8, GPTQ/Kimi I32, FP8).
+3. Explicit parameter source nodes (`kind="param"`) for custom param-transform ops.
+4. Explicit container Input/Output boundary ports (`input_ports`/`output_ports`, `is_boundary` edges).
+5. Verified periodic & run-length repeat folding (`× N`) with hyperparameter equivalence checks.
+6. HW-independent bottom-up metric aggregation (exact FLOPs, weight/activation/KV/SSM bytes).
+7. Multi-file line_index construction preserving call-stack attribution (`impl` + `call`).
 """
 
 from __future__ import annotations
 
 import re
-from collections import defaultdict
+from collections import defaultdict, deque
 from typing import Any
 
 import torch
 
-from ..safetensors_meta import CheckpointMetadata
+from ..resolver import extract_config_dtype
+from ..safetensors_meta import CheckpointMetadata, normalize_torch_dtype_str
 from ..schema import (
+    DtypeSource,
     GraphEdge,
     GraphNode,
     LineAnnotation,
     ModelIR,
     ModelMeta,
     NodeMetrics,
+    PortSpec,
     SemanticFamily,
     TensorSpec,
     VisualShape,
 )
-from .meta_tracer import RawTrace, TracedModuleEvent, TracedOpEvent
+from .meta_tracer import RawTrace, TracedModuleEvent
 from .metrics import (
     collect_direct_parameters,
     estimate_leaf_metrics,
+    estimate_op_metrics,
+    eval_concrete_shape,
     extract_named_axes,
     format_shape_comment,
-    infer_symbolic_shape,
+    solve_symbolic_shape_dual,
 )
 from .source_mapper import SourceMapper
 
 
-# Low-level tensor ops considered "plumbing" (hidden in Clean View, shown in Raw Ops mode)
+# Low-level tensor ops considered "plumbing" (bridged over in Clean View, shown in Raw Ops mode)
 _PLUMBING_OPS = {
     "contiguous",
     "to",
@@ -112,14 +117,21 @@ _PLUMBING_OPS = {
     "repeat_interleave",
     "broadcast_to",
     "index_copy",
+    "index_copy_",
     "index_add",
+    "index_add_",
     "scatter",
+    "scatter_",
+    "scatter_add",
+    "scatter_add_",
     "gather",
+    "index_select",
     "slice",
     "narrow",
     "select",
     "unbind",
     "split",
+    "tensor_split",
     "chunk",
     "cat",
     "stack",
@@ -131,16 +143,32 @@ _PLUMBING_OPS = {
     "one_hot",
     "greater",
     "copy",
+    "copy_",
     "fill",
+    "fill_",
+    "sort",
+    "argsort",
+    "histc",
+    "bincount",
+    "unique",
+    "nonzero",
+    "flip",
+    "roll",
+    "diag",
+    "diagonal",
+    "dropout",
+    "feature_dropout",
 }
 
 _MEANINGFUL_OP_MAP: dict[str, tuple[str, SemanticFamily, VisualShape, str | None]] = {
     "matmul": ("MatMul", "linear", "box", None),
-    "bmm": ("MatMul", "linear", "box", None),
-    "mm": ("MatMul", "linear", "box", None),
+    "bmm": ("BMM", "linear", "box", None),
+    "mm": ("MM", "linear", "box", None),
+    "grouped_mm": ("GroupedMM", "moe", "box", None),
+    "_grouped_mm": ("GroupedMM", "moe", "box", None),
     "einsum": ("Einsum", "linear", "box", None),
     "linear": ("Linear", "linear", "box", None),
-    "addmm": ("Linear", "linear", "box", None),
+    "addmm": ("AddMM", "linear", "box", None),
     "embedding": ("Embedding", "embedding", "box", None),
     "conv1d": ("Conv1D", "ssm", "box", None),
     "conv2d": ("Conv2D", "linear", "box", None),
@@ -155,6 +183,7 @@ _MEANINGFUL_OP_MAP: dict[str, tuple[str, SemanticFamily, VisualShape, str | None
     "rms_norm": ("RMSNorm", "norm", "box", None),
     "layer_norm": ("LayerNorm", "norm", "box", None),
     "scaled_dot_product_attention": ("SDPA", "attention", "box", "mha"),
+    "linalg_solve_triangular": ("TriSolve", "ssm", "box", None),
     "add": ("+", "residual", "circle_op", "add"),
     "__add__": ("+", "residual", "circle_op", "add"),
     "__radd__": ("+", "residual", "circle_op", "add"),
@@ -167,9 +196,11 @@ _MEANINGFUL_OP_MAP: dict[str, tuple[str, SemanticFamily, VisualShape, str | None
     "div": ("÷", "residual", "circle_op", "div"),
     "truediv": ("÷", "residual", "circle_op", "div"),
     "__truediv__": ("÷", "residual", "circle_op", "div"),
+    "neg": ("−x", "op", "circle_op", None),
+    "__neg__": ("−x", "op", "circle_op", None),
     "topk": ("TopK", "moe", "box", None),
-    "cos": ("Cos", "embedding", "plot", "rope"),
-    "sin": ("Sin", "embedding", "plot", "rope"),
+    "cos": ("Cos", "embedding", "box", "rope"),
+    "sin": ("Sin", "embedding", "box", "rope"),
     "pow": ("Pow", "activation", "box", None),
     "__pow__": ("Pow", "activation", "box", None),
     "rsqrt": ("RSqrt", "norm", "box", None),
@@ -189,7 +220,6 @@ def _fmt_k(n: int) -> str:
 
 
 def _strip_family_prefix(cls_name: str) -> str:
-    """Strip model family prefix so e.g. Qwen3MoeDecoderLayer doesn't trigger 'moe' classification."""
     stripped = re.sub(
         r"^(Llama\d*|GPT2|Bert|Roberta|ModernBert|T5|Qwen\d*MoeText|Qwen\d*Moe|Qwen\d*VL|Qwen\d*|Ergo|Gemma\d*Text|Gemma\d*|DeepseekV\d+|Deepseek|Mistral|Mixtral|Phi\d*|Olmo\d*|Granite)",
         "",
@@ -247,11 +277,27 @@ def _clean_module_label(path: str, cls_name: str) -> str:
     return leaf
 
 
+def _short_port_name(raw_name: str | None, fallback: str) -> str:
+    if not raw_name:
+        return fallback
+    s = raw_name.strip()
+    if s.isdigit():
+        return fallback
+    # Strip leading container indexing noise like "0", "[0]"
+    s = s.replace("hidden_states", "hidden").replace("position_embeddings", "pos_emb")
+    s = s.replace("attention_mask", "attn_mask").replace("top_k_index", "topk_idx")
+    s = s.replace("topk_indices", "topk_idx").replace("top_k_weights", "topk_w")
+    s = s.replace("topk_weights", "topk_w").replace("encoder_hidden_states", "enc_hidden")
+    if len(s) > 20:
+        s = s[:19] + "…"
+    return s
+
+
 def _classify_module(
     ev: TracedModuleEvent,
     config: Any,
-) -> tuple[str, str | None, list[str], SemanticFamily, VisualShape, str | None, bool]:
-    """Return (label, subtitle, badges, family, visual_shape, glyph, is_moe_experts)."""
+) -> tuple[str, str | None, list[str], SemanticFamily, VisualShape, str | None, bool, bool]:
+    """Return (label, subtitle, badges, family, visual_shape, glyph, is_moe_experts, is_cross_attn)."""
     mod = ev.module
     raw_cls_low = ev.module_class.lower()
     cls_low = _strip_family_prefix(ev.module_class).lower()
@@ -263,43 +309,37 @@ def _classify_module(
     family: SemanticFamily = "structure"
     shape: VisualShape = "box"
     glyph: str | None = None
-    is_moe_experts = False
     text_cfg = getattr(config, "text_config", None) or config
 
     # 1. Embeddings
     if isinstance(mod, torch.nn.Embedding) or ("embedding" in cls_low and "rotary" not in cls_low):
         family = "embedding"
         if isinstance(mod, torch.nn.Embedding):
-            subtitle = f"vocab {_fmt_k(mod.num_embeddings)} × d {mod.embedding_dim}"
+            subtitle = f"V {_fmt_k(mod.num_embeddings)} × D {mod.embedding_dim}"
         elif "ngram" in cls_low or "ple" in cls_low:
             label = "Engram"
             badges.append("N-Gram PLE")
-        return label, subtitle, badges, family, "box", glyph, False
+        return label, subtitle, badges, family, "box", glyph, False, False
 
     # 2. Rotary / Positional Encoding
     if "rotary" in cls_low or "positional" in cls_low:
-        return label, subtitle, ["RoPE"], "embedding", "circle_op", "rope", False
+        return label, subtitle, ["RoPE"], "embedding", "box", "rope", False, False
 
     # 3. Output LM Head
     if leaf_low == "lm_head" or ("lmhead" in cls_low and isinstance(mod, torch.nn.Linear)):
         family = "output"
         if isinstance(mod, torch.nn.Linear):
             subtitle = f"{_fmt_k(mod.in_features)} → {_fmt_k(mod.out_features)}"
-            shape = "trapezoid_up" if mod.out_features > mod.in_features else "box"
-        return "LM Head", subtitle, badges, family, shape, None, False
+        return "LM Head", subtitle, badges, family, "box", None, False, False
 
-    # 4. Linear / Conv1D (GPT-2 Conv1D)
+    # 4. Linear / Conv1D
     if isinstance(mod, torch.nn.Linear) or cls_low == "conv1d":
         family = "linear"
         in_f = getattr(mod, "in_features", None) or getattr(mod, "nx", None)
         out_f = getattr(mod, "out_features", None) or getattr(mod, "nf", None)
         if in_f is not None and out_f is not None:
             subtitle = f"{_fmt_k(int(in_f))} → {_fmt_k(int(out_f))}"
-            if int(out_f) > int(in_f) * 1.1:
-                shape = "trapezoid_up"
-            elif int(out_f) < int(in_f) * 0.9:
-                shape = "trapezoid_down"
-        return label, subtitle, badges, family, shape, None, False
+        return label, subtitle, badges, family, "box", None, False, False
 
     # 5. Norms
     if isinstance(mod, (torch.nn.LayerNorm, torch.nn.RMSNorm)) or "norm" in cls_low:
@@ -307,23 +347,22 @@ def _classify_module(
         norm_shape = getattr(mod, "normalized_shape", None)
         if norm_shape:
             dim = norm_shape[-1] if isinstance(norm_shape, (tuple, list)) else norm_shape
-            subtitle = f"d {dim}"
+            subtitle = f"D {dim}"
         elif hasattr(mod, "weight") and mod.weight is not None and mod.weight.ndim >= 1:
-            subtitle = f"d {mod.weight.shape[-1]}"
-        return label, subtitle, badges, family, "box", None, False
+            subtitle = f"D {mod.weight.shape[-1]}"
+        return label, subtitle, badges, family, "box", None, False, False
 
     # 6. Activations
     if isinstance(mod, (torch.nn.SiLU, torch.nn.GELU, torch.nn.ReLU, torch.nn.Sigmoid, torch.nn.Tanh)) or "activation" in cls_low:
         family = "activation"
-        shape = "plot"
         for act_key in ("silu", "gelu", "relu2", "relu", "sigmoid", "tanh"):
             if act_key in raw_cls_low:
                 glyph = act_key
                 label = act_key.upper() if act_key in ("silu", "gelu") else act_key.capitalize()
                 break
-        return label, subtitle, badges, family, shape, glyph, False
+        return label, subtitle, badges, family, "box", glyph, False, False
 
-    # 7. Decoder / Encoder Layer containers (check BEFORE moe/attention so DecoderLayer stays structure!)
+    # 7. Decoder / Encoder Layer containers
     if "decoderlayer" in cls_low or "encoderlayer" in cls_low or cls_low in ("block", "layer", "t5block"):
         layer_type = getattr(mod, "layer_type", None)
         if layer_type == "linear_attention":
@@ -340,23 +379,23 @@ def _classify_module(
             badges.append("Dense MLP")
         if hasattr(mod, "ple_layer") or hasattr(mod, "engram"):
             badges.append("+ Engram")
-        return label, subtitle, badges, "structure", "box", None, False
+        return label, subtitle, badges, "structure", "box", None, False, False
 
     # 8. Hyper-connection / Mixer / Residual Gate
     if "mixer" in cls_low or "hyper" in cls_low:
-        return label, subtitle, ["Streams"], "structure", "box", None, False
+        return label, subtitle, ["Streams"], "structure", "box", None, False, False
     if "residual" in cls_low or "gatedresidual" in cls_low:
-        return label, subtitle, ["Gate"], "residual", "box", None, False
+        return label, subtitle, ["Gate"], "residual", "box", None, False, False
 
     # 9. SSM / Linear Attention / DeltaNet
     if any(k in cls_low for k in ("deltanet", "mamba", "ssm", "recurrent", "linearattn")):
         family = "ssm"
         badges.append("DeltaNet" if "delta" in cls_low else "SSM")
-        return label, subtitle, badges, family, "box", "ssm", False
+        return label, subtitle, badges, family, "box", "ssm", False, False
 
     # 10. Attention & Indexer
     if "indexer" in cls_low:
-        return "QSA Indexer", "Sparse Top-K", ["QSA"], "attention", "box", None, False
+        return "QSA Indexer", "Sparse Top-K", ["QSA"], "attention", "box", None, False, False
 
     if "attention" in cls_low or leaf_low in ("self_attn", "attn", "cross_attn"):
         family = "attention"
@@ -378,6 +417,10 @@ def _classify_module(
             badges.append(f"MLA r={getattr(text_cfg, 'kv_lora_rank')}")
             if heads:
                 badges.append(f"{heads}H")
+            d_qk = int(getattr(text_cfg, "qk_nope_head_dim", 0) or 0) + int(getattr(text_cfg, "qk_rope_head_dim", 0) or 0)
+            d_v = getattr(text_cfg, "v_head_dim", None)
+            if d_qk and d_v:
+                subtitle = f"qk {d_qk} · v {d_v}"
         elif heads and kv_heads and int(kv_heads) < int(heads):
             glyph = "gqa"
             badges.append(f"GQA {heads}Q:{kv_heads}KV")
@@ -385,21 +428,21 @@ def _classify_module(
             glyph = "mha"
             badges.append(f"MHA {heads}H")
 
-        if head_dim:
-            subtitle = f"head_dim {head_dim}"
+        if subtitle is None and head_dim:
+            subtitle = f"Dh {head_dim}"
 
         sw = getattr(mod, "sliding_window", None)
         if sw is None and getattr(mod, "layer_type", None) == "sliding_attention":
             sw = getattr(text_cfg, "sliding_window", None)
         if sw:
-            badges.append(f"Window {sw}")
+            badges.append(f"Win {sw}")
         if getattr(mod, "layer_type", None) == "full_attention" and "ergo" in raw_cls_low:
             badges.append("Global NoPE")
         if hasattr(mod, "q_norm") or hasattr(mod, "k_norm"):
             badges.append("QK-Norm")
-        return label, subtitle, badges, family, "box", glyph, False
+        return label, subtitle, badges, family, "box", glyph, False, is_cross
 
-    # 11. MoE / Experts / Router (check `experts` leaf/suffix FIRST!)
+    # 11. MoE / Experts / Router
     cfg_n_exp = (
         getattr(text_cfg, "num_experts", None)
         or getattr(text_cfg, "num_local_experts", None)
@@ -408,13 +451,13 @@ def _classify_module(
     if cls_low.endswith("experts") or leaf_low == "experts":
         n_exp = getattr(mod, "num_experts", None) or cfg_n_exp
         subtitle = f"{n_exp} experts" if n_exp else None
-        return "Experts", subtitle, [], "moe", "box", "moe", True
+        return "Experts", subtitle, [], "moe", "box", "moe", True, False
 
     if "router" in cls_low or leaf_low == "gate":
         n_exp = getattr(mod, "num_experts", None) or cfg_n_exp
         top_k = getattr(mod, "top_k", None) or getattr(text_cfg, "num_experts_per_tok", None)
         subtitle = f"top-{top_k} / {n_exp}" if (n_exp and top_k) else None
-        return "Router", subtitle, [], "moe", "box", None, False
+        return "Router", subtitle, [], "moe", "box", None, False, False
 
     if "moe" in cls_low or "sparsemoe" in cls_low:
         n_exp = getattr(mod, "num_experts", None) or cfg_n_exp
@@ -423,12 +466,11 @@ def _classify_module(
             badges.append(f"{n_exp}E · Top-{top_k}")
         if hasattr(mod, "shared_expert") or hasattr(mod, "shared_experts"):
             badges.append("+ Shared")
-        return "MoE", subtitle, badges, "moe", "box", "moe", False
+        return "MoE", subtitle, badges, "moe", "box", "moe", False, False
 
     # 12. MLP / FeedForward / Shared Expert
     if any(k in cls_low for k in ("mlp", "feedforward", "ffn", "densereludense", "densegatedact", "sharedexpert")):
         family = "ffn"
-        shape = "hexagon"
         act = str(getattr(text_cfg, "hidden_act", "") or getattr(text_cfg, "activation_function", "") or "").lower()
         if "silu" in act or "swiglu" in act or hasattr(mod, "gate_proj"):
             glyph = "silu"
@@ -446,14 +488,16 @@ def _classify_module(
             label = "Shared Expert"
             inter = getattr(text_cfg, "shared_expert_intermediate_size", None) or inter
         if inter:
-            subtitle = f"d {_fmt_k(int(inter))}"
-        return label, subtitle, badges, family, shape, glyph, False
+            subtitle = f"F {_fmt_k(int(inter))}"
+        return label, subtitle, badges, family, "box", glyph, False, False
 
-    return label, subtitle, badges, family, shape, glyph, False
+    return label, subtitle, badges, family, shape, glyph, False, False
 
 
-def _detect_tied_weights(model: torch.nn.Module) -> tuple[dict[int, str], list[tuple[str, str]]]:
-    """Return (param_id -> canonical_name, [(source_module_path, target_module_path)])."""
+def _detect_tied_weights(
+    model: torch.nn.Module,
+    executed_mod_paths: set[str] | None = None,
+) -> tuple[dict[int, str], list[tuple[str, str]]]:
     by_id: dict[int, list[str]] = defaultdict(list)
     for name, p in model.named_parameters(remove_duplicate=False):
         by_id[id(p)].append(name)
@@ -462,11 +506,13 @@ def _detect_tied_weights(model: torch.nn.Module) -> tuple[dict[int, str], list[t
     tied_mod_pairs: list[tuple[str, str]] = []
     seen_pairs: set[tuple[str, str]] = set()
     for pid, names in by_id.items():
-        # Prefer embedding weight as canonical
-        names_sorted = sorted(
-            names,
-            key=lambda n: (0 if any(k in n for k in ("embed", "wte", "shared")) else 1, len(n), n),
-        )
+        def _rank(n: str) -> tuple[int, int, int, str]:
+            mod_p = ".".join(n.split(".")[:-1])
+            is_exec = 0 if (not executed_mod_paths or mod_p in executed_mod_paths) else 1
+            is_emb = 0 if any(k in n for k in ("embed", "wte", "shared")) else 1
+            return (is_exec, is_emb, len(n), n)
+
+        names_sorted = sorted(names, key=_rank)
         canonical[pid] = names_sorted[0]
         if len(names_sorted) > 1:
             src_mod = ".".join(names_sorted[0].split(".")[:-1])
@@ -484,19 +530,25 @@ def _structural_signature(
     node_id: str,
     nodes_by_id: dict[str, GraphNode],
 ) -> tuple[Any, ...]:
-    """Compute a structural fingerprint for repeat-folding identical layers."""
+    """Compute a strict structural + hyperparameter + dtype fingerprint for verified repeat folding."""
     n = nodes_by_id[node_id]
     child_sigs = tuple(
         _structural_signature(cid, nodes_by_id)
         for cid in n.children
         if cid in nodes_by_id and nodes_by_id[cid].kind == "module"
     )
-    param_shapes = tuple((p.shape, p.meta_dtype) for p in n.parameters)
+    param_sigs = tuple(
+        (tuple(p.shape), p.logical_dtype, p.storage_dtype, p.pack_factor, p.total_bytes, bool(p.tied_to))
+        for p in n.parameters
+    )
     return (
         n.module_class,
         n.label,
         tuple(n.badges),
-        param_shapes,
+        n.metrics.kv_window_size,
+        n.metrics.kv_elems_per_token,
+        n.metrics.state_bytes_per_seq,
+        param_sigs,
         child_sigs,
     )
 
@@ -505,12 +557,6 @@ def _fold_periodic_sequence(
     child_ids: list[str],
     nodes_by_id: dict[str, GraphNode],
 ) -> list[tuple[int, list[str]]]:
-    """Fold a list of sibling layer IDs into runs of `(repeat_count, template_group_ids)`.
-
-    Detects both simple consecutive repeats (period=1: `DecoderLayer × 32`) AND periodic
-    hybrid groups (period=2..6: e.g. `[Delta, Delta, Delta, Attn] × 9` or `[Local×3, Global] × 15`).
-    Prefers group-aligned starts (leaving zero ungrouped remainder at the tail) when equal coverage exists.
-    """
     sigs = [_structural_signature(cid, nodes_by_id) for cid in child_ids]
     n = len(child_ids)
 
@@ -532,7 +578,6 @@ def _fold_periodic_sequence(
     while i < n:
         best_period, best_count = best_run_at(i)
         if best_count >= 2 and best_period > 1 and (i + best_count * best_period) < n:
-            # Check if starting 1..(p-1) later covers just as many items AND reaches the exact end cleanly
             shifted = False
             for shift in range(1, best_period):
                 if i + shift >= n:
@@ -556,26 +601,6 @@ def _fold_periodic_sequence(
     return result
 
 
-def _is_modulelist_sequence(children: list[str], nodes_by_id: dict[str, GraphNode]) -> bool:
-    """Return True if a contiguous run of children are indexed layer modules (e.g. layers.0, layers.1...)."""
-    if len(children) < 3:
-        return False
-    digit_children = [
-        cid for cid in children
-        if cid in nodes_by_id
-        and nodes_by_id[cid].kind == "module"
-        and (nodes_by_id[cid].module_path or "").split(".")[-1].isdigit()
-    ]
-    return len(digit_children) >= 3
-
-
-def _scale_subtree_metrics(node_id: str, factor: int, nodes_by_id: dict[str, GraphNode]) -> None:
-    """Keep inner template nodes representing 1× while the outer repeat node stores `factor ×`."""
-    # Note: We scale ONLY the repeat container's aggregate metrics during bottom-up aggregation,
-    # keeping inner template nodes at single-layer values so inspecting a layer shows 1-layer cost!
-    pass
-
-
 def _collect_subtree_ids(root_id: str, nodes_by_id: dict[str, GraphNode]) -> set[str]:
     out = {root_id}
     stack = [root_id]
@@ -589,6 +614,45 @@ def _collect_subtree_ids(root_id: str, nodes_by_id: dict[str, GraphNode]) -> set
                 out.add(cid)
                 stack.append(cid)
     return out
+
+
+def _summarize_weight_dtypes(nodes_by_id: dict[str, GraphNode], root_children: list[str]) -> tuple[str, DtypeSource]:
+    bytes_by_dtype: dict[str, int] = defaultdict(int)
+    source_rank = {"checkpoint": 3, "quant_config": 2, "config_dtype": 1, "meta_default": 0}
+    best_source: DtypeSource = "meta_default"
+
+    def walk(nid: str, mult: int) -> None:
+        nonlocal best_source
+        n = nodes_by_id.get(nid)
+        if not n:
+            return
+        cur_mult = mult * max(1, n.repeat_count)
+        for p in n.parameters:
+            if p.tied_to is not None:
+                continue
+            bytes_by_dtype[p.logical_dtype] += p.total_bytes * cur_mult
+            if source_rank.get(p.dtype_source, 0) > source_rank.get(best_source, 0):
+                best_source = p.dtype_source
+        for cid in n.children:
+            walk(cid, cur_mult)
+
+    for rc in root_children:
+        walk(rc, 1)
+
+    total_b = sum(bytes_by_dtype.values())
+    if total_b <= 0:
+        return "unknown", best_source
+    ranked = sorted(bytes_by_dtype.items(), key=lambda kv: -kv[1])
+    if len(ranked) == 1 or (ranked[0][1] / total_b) >= 0.995:
+        return ranked[0][0], best_source
+    parts = []
+    for dt, b in ranked[:3]:
+        pct = b * 100.0 / total_b
+        if pct >= 0.5:
+            parts.append(f"{dt} {pct:.0f}%")
+        else:
+            parts.append(f"{dt} <1%")
+    return f"Mixed ({', '.join(parts)})", best_source
 
 
 def lift_trace_to_ir(
@@ -605,24 +669,70 @@ def lift_trace_to_ir(
     batch_size: int = 1,
     seq_len: int = 16,
     decoder_seq_len: int | None = None,
+    trace_batch: int | None = None,
+    trace_seq: int | None = None,
+    trace_decoder_seq: int | None = None,
+    probe2_shapes: dict[str, list[int]] | None = None,
+    probe2_batch: int | None = None,
+    probe2_seq: int | None = None,
+    probe2_decoder_seq: int | None = None,
 ) -> ModelIR:
-    tied_canonical, tied_mod_pairs = _detect_tied_weights(model)
+    executed_mod_paths = {ev.module_path for ev in trace.modules}
+    tied_canonical, tied_mod_pairs = _detect_tied_weights(model, executed_mod_paths=executed_mod_paths)
+    model_params_by_name: dict[str, torch.nn.Parameter] = dict(model.named_parameters(remove_duplicate=False))
+    attached_param_names: set[str] = set()
     nodes_by_id: dict[str, GraphNode] = {}
     root_children: list[str] = []
 
-    # Helper to attach symbolic shapes onto TensorSpecs
-    def enrich_spec(sp: TensorSpec) -> TensorSpec:
-        sym = infer_symbolic_shape(sp.shape, batch_size, seq_len, config, decoder_seq_len=decoder_seq_len)
+    b1 = trace_batch if trace_batch is not None else batch_size
+    s1 = trace_seq if trace_seq is not None else seq_len
+    sdec1 = trace_decoder_seq if trace_decoder_seq is not None else decoder_seq_len
+    b2 = probe2_batch if probe2_batch is not None else b1
+    s2 = probe2_seq if probe2_seq is not None else s1
+    sdec2 = probe2_decoder_seq if probe2_decoder_seq is not None else sdec1
+
+    _, config_dtype = extract_config_dtype(config)
+    quant_cfg = ckpt_meta.summary.quantization
+    if quant_cfg is None:
+        raw_q = getattr(config, "quantization_config", None)
+        if hasattr(raw_q, "to_dict"):
+            quant_cfg = raw_q.to_dict()
+        elif isinstance(raw_q, dict):
+            quant_cfg = raw_q
+
+    # Detect authentic activation dtype from traced floating-point activations
+    act_dtype = config_dtype or "float32"
+    for ev in trace.modules:
+        if ev.outputs:
+            dt = normalize_torch_dtype_str(ev.outputs[0].dtype)
+            if dt in ("bfloat16", "float16", "float32"):
+                act_dtype = dt
+                break
+
+    def enrich_spec(sp: TensorSpec, context_family: str | None = None) -> TensorSpec:
+        sh2 = probe2_shapes.get(sp.tensor_id) if probe2_shapes else None
+        sym = solve_symbolic_shape_dual(
+            shape1=sp.shape,
+            shape2=sh2,
+            b1=b1,
+            s1=s1,
+            b2=b2,
+            s2=s2,
+            config=config,
+            sdec1=sdec1,
+            sdec2=sdec2,
+            context_family=context_family,
+        )
+        concrete = eval_concrete_shape(sym, sp.shape, batch_size, seq_len, decoder_seq_len=decoder_seq_len)
         return TensorSpec(
             tensor_id=sp.tensor_id,
             name=sp.name,
-            shape=list(sp.shape),
+            shape=concrete,
             sym_shape=sym,
             dtype=sp.dtype,
         )
 
     # 1. Create Input I/O nodes
-    input_node_ids: list[str] = []
     for sp in trace.root_inputs:
         in_name = (sp.name or "input").split(".")[0]
         nid = f"input.{in_name}"
@@ -640,15 +750,49 @@ def lift_trace_to_ir(
             outputs=[esp],
         )
         root_children.append(nid)
-        input_node_ids.append(nid)
 
     # 2. Build module nodes
     mod_events_by_id: dict[str, TracedModuleEvent] = {}
+    mod_arg_names_by_id: dict[str, dict[str, str]] = {}  # node_id -> {tensor_id: arg_name}
     for ev in trace.modules:
         mod_events_by_id[ev.event_id] = ev
-        label, subtitle, badges, family, vshape, glyph, is_moe_exp = _classify_module(ev, config)
-        params = collect_direct_parameters(ev.module, ev.module_path, tied_canonical, ckpt_meta)
-        metrics = estimate_leaf_metrics(ev.module, params, config, family, is_moe_experts=is_moe_exp)
+        label, subtitle, badges, family, vshape, glyph, is_moe_exp, is_cross = _classify_module(ev, config)
+        in_specs = [enrich_spec(s, context_family=family) for s in ev.inputs]
+        out_specs = [enrich_spec(s, context_family=family) for s in ev.outputs]
+        params = collect_direct_parameters(
+            ev.module,
+            ev.module_path,
+            tied_canonical,
+            ckpt_meta,
+            config_dtype=config_dtype,
+            quant_cfg=quant_cfg,
+        )
+        for p in params:
+            attached_param_names.add(p.name)
+        is_noop_module = (
+            isinstance(ev.module, (torch.nn.Dropout, torch.nn.Identity))
+            and not ev.module.training
+            and not params
+        )
+        metrics = estimate_leaf_metrics(
+            ev.module,
+            params,
+            config,
+            family,
+            is_moe_experts=is_moe_exp,
+            task_archetype=task_archetype,
+            outputs=out_specs,
+            trace_batch=batch_size,
+            trace_seq=seq_len,
+            act_dtype=act_dtype,
+            is_cross_attention=is_cross,
+        )
+
+        arg_map: dict[str, str] = {}
+        for sp, aname in zip(ev.inputs, ev.input_arg_names):
+            if aname and sp.tensor_id not in arg_map:
+                arg_map[sp.tensor_id] = aname
+        mod_arg_names_by_id[ev.event_id] = arg_map
 
         node = GraphNode(
             id=ev.event_id,
@@ -660,10 +804,11 @@ def lift_trace_to_ir(
             visual_shape=vshape,
             glyph=glyph,
             parent_id=ev.parent_event_id,
+            is_plumbing=is_noop_module,
             module_path=ev.module_path,
             module_class=ev.module_class,
-            inputs=[enrich_spec(s) for s in ev.inputs],
-            outputs=[enrich_spec(s) for s in ev.outputs],
+            inputs=in_specs,
+            outputs=out_specs,
             parameters=params,
             metrics=metrics,
             source_refs=list(ev.source_refs),
@@ -674,9 +819,7 @@ def lift_trace_to_ir(
         else:
             root_children.append(ev.event_id)
 
-    # 3. Build primitive op nodes (attach under active parent module; mark plumbing ops)
-    # Skip ops inside leaf nn.Linear / nn.Embedding / nn.LayerNorm / nn.RMSNorm / nn.Dropout
-    # so leaf modules stay clean atoms rather than showing internal F.linear / F.embedding boilerplate
+    # 3. Build primitive op nodes (and param source chips for param-only ops!)
     leaf_atomic_classes = (
         torch.nn.Linear,
         torch.nn.Embedding,
@@ -686,7 +829,8 @@ def lift_trace_to_ir(
         torch.nn.Conv1d,
         torch.nn.Conv2d,
     )
-    op_redirect: dict[str, str] = {}  # skipped op_id -> enclosing atomic module_id
+    op_redirect: dict[str, str] = {}
+    param_node_edges: list[tuple[str, str, str, list[int], str]] = []  # (param_nid, op_nid, param_name, shape, dtype)
 
     for op in trace.ops:
         parent_ev = mod_events_by_id.get(op.parent_event_id) if op.parent_event_id else None
@@ -695,15 +839,18 @@ def lift_trace_to_ir(
             continue
 
         op_low = op.op_name.lower()
-        out_specs = [enrich_spec(s) for s in op.outputs]
-        in_specs = [enrich_spec(s) for s in op.inputs]
-        is_mask_util = bool(op.source_ref and "masking_utils" in op.source_ref.file)
+        parent_fam = nodes_by_id[op.parent_event_id].family if (op.parent_event_id and op.parent_event_id in nodes_by_id) else None
+        out_specs = [enrich_spec(s, context_family=parent_fam) for s in op.outputs]
+        in_specs = [enrich_spec(s, context_family=parent_fam) for s in op.inputs]
+        is_mask_util = bool(op.source_refs and any("masking_utils" in r.file for r in op.source_refs))
         is_integer_index_op = bool(
             out_specs and all(s.dtype in ("int64", "int32", "int16", "uint8", "bool") for s in out_specs)
         )
+        is_no_input_const = (not in_specs) and (not op.param_inputs)
         is_plumbing = (
             is_mask_util
             or is_integer_index_op
+            or is_no_input_const
             or op_low in _PLUMBING_OPS
             or (op_low.startswith("__") and op_low not in _MEANINGFUL_OP_MAP)
         )
@@ -714,12 +861,72 @@ def lift_trace_to_ir(
             family = "op"
             vshape = "box"
             glyph = None
-            is_plumbing = True if (is_mask_util or is_integer_index_op or op_low in _PLUMBING_OPS) else is_plumbing
+            is_plumbing = True if (is_mask_util or is_integer_index_op or is_no_input_const or op_low in _PLUMBING_OPS) else is_plumbing
+
+        op_metrics = estimate_op_metrics(op.op_name, op.all_in_shapes, out_specs, b1, s1)
+        # Attach parameters from uninvoked submodules used directly by functional ops
+        # (e.g. Qwen4 DeltaNet calling `F.conv1d(x, self.conv1d.weight)` directly!)
+        op_direct_params = []
+        if op.param_inputs:
+            from ..safetensors_meta import resolve_param_storage
+            from ..schema import ParameterInfo
+            for pin in op.param_inputs:
+                if pin.name in attached_param_names:
+                    continue
+                raw_p = model_params_by_name.get(pin.name)
+                if raw_p is None:
+                    continue
+                attached_param_names.add(pin.name)
+                canon = tied_canonical.get(id(raw_p))
+                tied_to = canon if (canon and canon != pin.name) else None
+                resolved = resolve_param_storage(
+                    param_name=pin.name,
+                    logical_shape=list(raw_p.shape),
+                    meta_dtype=normalize_torch_dtype_str(raw_p.dtype),
+                    ckpt_meta=ckpt_meta,
+                    config_dtype=config_dtype,
+                    quant_cfg=quant_cfg,
+                )
+                pinfo = ParameterInfo(
+                    name=pin.name,
+                    shape=list(raw_p.shape),
+                    num_params=int(raw_p.numel()),
+                    meta_dtype=normalize_torch_dtype_str(raw_p.dtype),
+                    logical_dtype=resolved.logical_dtype,
+                    storage_dtype=resolved.storage_dtype,
+                    storage_shape=resolved.storage_shape,
+                    pack_factor=resolved.pack_factor,
+                    bits_per_elem=resolved.bits_per_elem,
+                    effective_bits_per_elem=resolved.effective_bits_per_elem,
+                    group_size=resolved.group_size,
+                    quant_method=resolved.quant_method,
+                    dtype_source=resolved.dtype_source,
+                    checkpoint_dtype=resolved.checkpoint_dtype,
+                    shard=resolved.shard,
+                    byte_size=resolved.byte_size,
+                    aux_bytes=resolved.aux_bytes,
+                    total_bytes=resolved.total_bytes,
+                    aux_tensors=resolved.aux_tensors,
+                    tied_to=tied_to,
+                    quant_meta=resolved.quant_meta,
+                )
+                op_direct_params.append(pinfo)
+                if tied_to is None:
+                    op_metrics.total_params += pinfo.num_params
+                    op_metrics.active_params += pinfo.num_params
+                    op_metrics.weight_bytes += pinfo.total_bytes
+                op_metrics.active_weight_bytes += pinfo.total_bytes
+                if op_low == "conv1d" and op_metrics.flops_per_token == 0 and len(raw_p.shape) == 3:
+                    op_metrics.flops_per_token += float(2 * raw_p.shape[0] * raw_p.shape[1] * raw_p.shape[2])
+
         subtitle = None
-        if out_specs and vshape == "box":
+        if op_metrics.gemm_shapes:
+            g = op_metrics.gemm_shapes[0]
+            subtitle = f"K={g.k} → N={g.n}"
+        elif out_specs and vshape == "box":
             subtitle = "×".join(str(x) for x in out_specs[0].shape[-2:]) if len(out_specs[0].shape) >= 2 else None
 
-        refs = [op.source_ref] if op.source_ref else []
+        refs = list(op.source_refs)
         node = GraphNode(
             id=op.event_id,
             kind="op",
@@ -734,6 +941,8 @@ def lift_trace_to_ir(
             op_attrs=op.op_attrs,
             inputs=in_specs,
             outputs=out_specs,
+            parameters=op_direct_params,
+            metrics=op_metrics,
             source_refs=refs,
         )
         nodes_by_id[op.event_id] = node
@@ -742,13 +951,52 @@ def lift_trace_to_ir(
         else:
             root_children.append(op.event_id)
 
+        # If a non-plumbing op has no activation inputs but consumes learned parameters/buffers
+        # (e.g., `1 + self.weight` in Gemma3/Qwen4 RMSNorm or `exp(self.A_log)` in DeltaNet),
+        # emit an explicit compact `kind="param"` source chip so `in_degree >= 1`!
+        if not is_plumbing and not in_specs and op.param_inputs:
+            p_in = op.param_inputs[0]
+            short_p = p_in.name.split(".")[-1]
+            p_nid = f"param.{op.parent_event_id or 'root'}.{short_p}"
+            if p_nid not in nodes_by_id:
+                p_refs = list(refs)
+                if not p_refs and op.parent_event_id and op.parent_event_id in nodes_by_id:
+                    p_refs = list(nodes_by_id[op.parent_event_id].source_refs[:1])
+                p_spec = TensorSpec(
+                    tensor_id=f"param_t_{p_nid}",
+                    name=short_p,
+                    shape=list(p_in.shape),
+                    sym_shape=list(p_in.shape),
+                    dtype=p_in.dtype,
+                )
+                p_node = GraphNode(
+                    id=p_nid,
+                    kind="param",
+                    label=short_p,
+                    subtitle=f"[{'×'.join(str(x) for x in p_in.shape)}] {p_in.dtype}",
+                    family="param",
+                    visual_shape="param",
+                    parent_id=op.parent_event_id,
+                    outputs=[p_spec],
+                    source_refs=p_refs,
+                )
+                nodes_by_id[p_nid] = p_node
+                if op.parent_event_id and op.parent_event_id in nodes_by_id:
+                    # Insert param source before the consuming op
+                    ch = nodes_by_id[op.parent_event_id].children
+                    idx = ch.index(op.event_id) if op.event_id in ch else len(ch)
+                    ch.insert(idx, p_nid)
+                else:
+                    root_children.insert(max(0, len(root_children) - 1), p_nid)
+            param_node_edges.append((p_nid, op.event_id, short_p, list(p_in.shape), p_in.dtype))
+
     # 4. Create Output I/O node(s)
-    output_node_ids: list[str] = []
     primary_out_names = ("logits", "last_hidden_state", "pooler_output", "prediction_logits")
     chosen_outs = [s for s in trace.root_outputs if (s.name or "") in primary_out_names]
     if not chosen_outs and trace.root_outputs:
         chosen_outs = [trace.root_outputs[0]]
 
+    output_node_ids: list[str] = []
     for sp in chosen_outs:
         out_name = sp.name or "output"
         nid = f"output.{out_name}"
@@ -768,11 +1016,7 @@ def lift_trace_to_ir(
         root_children.append(nid)
         output_node_ids.append(nid)
 
-    # 5. Unwrap trivial single-backbone wrapper (e.g., `model` / `transformer` / `bert`) ONLY if helpful?
-    # Actually keeping `model` expanded or unwrapping `model` into top-level makes the initial view
-    # look just like ByHand (`ids -> Token Embedding -> Layer × N -> Norm -> LM Head -> logits`)!
-    # Let's unwrap a top-level backbone wrapper (e.g. `model`, `transformer`, `bert`) when it's a direct
-    # child of root alongside `lm_head` so the user immediately sees Token Embedding -> Layers -> LM Head!
+    # 5. Unwrap trivial top-level backbone wrapper (e.g. `model`, `transformer`, `bert`)
     backbone_names = {"model", "transformer", "bert", "roberta", "gpt_neox"}
     for bname in list(backbone_names):
         if bname in nodes_by_id and nodes_by_id[bname].parent_id is None and len(nodes_by_id[bname].children) >= 2:
@@ -783,19 +1027,16 @@ def lift_trace_to_ir(
                 if cid in nodes_by_id:
                     nodes_by_id[cid].parent_id = None
             root_children = root_children[:idx] + promoted + root_children[idx + 1 :]
-            # Redirect edges referencing bname -> its first/last meaningful child? Keep bnode removed cleanly
             op_redirect[bname] = promoted[-1]
             del nodes_by_id[bname]
             break
 
-    # 6. Periodic & Run-Length Repeat Folding on any parent containing indexed layer runs!
+    # 6. Verified Periodic & Run-Length Repeat Folding
     def apply_repeat_folding(parent_id: str | None, children_list: list[str]) -> list[str]:
-        # First recurse into children
         for cid in list(children_list):
             if cid in nodes_by_id and nodes_by_id[cid].children:
                 nodes_by_id[cid].children = apply_repeat_folding(cid, nodes_by_id[cid].children)
 
-        # Find contiguous spans of digit-indexed module children (e.g. layers.0 .. layers.31)
         new_children: list[str] = []
         i = 0
         m = len(children_list)
@@ -811,7 +1052,6 @@ def lift_trace_to_ir(
                 i += 1
                 continue
 
-            # Collect full contiguous indexed run with same module prefix
             prefix = ".".join((n.module_path or "").split(".")[:-1])
             j = i + 1
             while j < m:
@@ -846,17 +1086,18 @@ def lift_trace_to_ir(
                     first_node = nodes_by_id[template_ids[0]]
                     rep_id = f"{prefix or 'stack'}.repeat_{repeat_counter}"
 
-                    # Compute layer index range for label/metadata
                     indices = []
                     for cid_cov in covered_ids:
                         tail = (nodes_by_id[cid_cov].module_path or "").split(".")[-1]
                         if tail.isdigit():
                             indices.append(int(tail))
 
+                    last_node = nodes_by_id[covered_ids[-1]]
+                    # Map last covered layer's outputs onto repeat box AND keep template's internal output tids
+                    rep_outputs = list(last_node.outputs)
                     if period == 1:
                         rep_label = first_node.label
                         rep_children = list(first_node.children)
-                        # Re-parent template's children directly under repeat box (like Encoder × 6)
                         for gc in rep_children:
                             if gc in nodes_by_id:
                                 nodes_by_id[gc].parent_id = rep_id
@@ -865,8 +1106,10 @@ def lift_trace_to_ir(
                         rep_refs = list(first_node.source_refs)
                         rep_params = list(first_node.parameters)
                         rep_inputs = list(first_node.inputs)
-                        rep_outputs = list(nodes_by_id[covered_ids[-1]].outputs)
-                        # Redirect first_node and dropped nodes to rep_id
+                        # Keep template output tensor_ids on rep_node too so boundary ports map cleanly!
+                        template_out_specs = list(first_node.outputs)
+                        if template_ids[0] in mod_arg_names_by_id:
+                            mod_arg_names_by_id[rep_id] = dict(mod_arg_names_by_id[template_ids[0]])
                         for d_id in covered_ids:
                             for sub_id in _collect_subtree_ids(d_id, nodes_by_id):
                                 if d_id != template_ids[0]:
@@ -874,8 +1117,10 @@ def lift_trace_to_ir(
                                     nodes_by_id.pop(sub_id, None)
                         op_redirect[template_ids[0]] = rep_id
                         nodes_by_id.pop(template_ids[0], None)
+                        # Preserve first_node's own metrics (e.g. direct params) before aggregation
+                        rep_own_metrics = first_node.metrics
+                        rep_internal_out_tids = [s.tensor_id for s in template_out_specs]
                     else:
-                        # Multi-layer periodic group (e.g. [Delta, Delta, Delta, Attn] × 9 -> Group × 9)
                         rep_label = "Group"
                         rep_children = list(template_ids)
                         for tid in template_ids:
@@ -885,13 +1130,16 @@ def lift_trace_to_ir(
                         rep_refs = list(first_node.source_refs)
                         rep_params = []
                         rep_inputs = list(first_node.inputs)
-                        rep_outputs = list(nodes_by_id[covered_ids[-1]].outputs)
+                        if template_ids[0] in mod_arg_names_by_id:
+                            mod_arg_names_by_id[rep_id] = dict(mod_arg_names_by_id[template_ids[0]])
+                        rep_internal_out_tids = [s.tensor_id for s in nodes_by_id[template_ids[-1]].outputs]
                         for d_id in dropped_ids:
                             for sub_id in _collect_subtree_ids(d_id, nodes_by_id):
                                 op_redirect[sub_id] = rep_id
                                 nodes_by_id.pop(sub_id, None)
+                        rep_own_metrics = NodeMetrics()
 
-                    idx_range = f"layers {indices[0]}–{indices[-1]}" if len(indices) >= 2 else ""
+                    idx_range = f"L{indices[0]}–L{indices[-1]}" if len(indices) >= 2 else ""
                     rep_node = GraphNode(
                         id=rep_id,
                         kind="repeat",
@@ -907,9 +1155,11 @@ def lift_trace_to_ir(
                         is_expandable=bool(rep_children),
                         module_path=f"{prefix}[{indices[0]}..{indices[-1]}]" if indices else prefix,
                         module_class=rep_class,
+                        op_attrs={"_template_out_tids": rep_internal_out_tids},
                         inputs=rep_inputs,
                         outputs=rep_outputs,
                         parameters=rep_params,
+                        metrics=rep_own_metrics,
                         source_refs=rep_refs,
                     )
                     nodes_by_id[rep_id] = rep_node
@@ -920,7 +1170,7 @@ def lift_trace_to_ir(
 
     root_children = apply_repeat_folding(None, root_children)
 
-    # 7. Resolve producer -> consumer dataflow edges (respecting redirects from folded/atomic nodes)
+    # 7. Resolve producer -> consumer dataflow edges + explicit container boundary ports!
     def resolve_node_id(nid: str) -> str | None:
         seen: set[str] = set()
         cur = nid
@@ -937,36 +1187,65 @@ def lift_trace_to_ir(
             cur = nodes_by_id.get(cur.parent_id)
         return False
 
+    def depth_of(x: str) -> int:
+        d = 0
+        cur = nodes_by_id.get(x)
+        while cur and cur.parent_id:
+            d += 1
+            cur = nodes_by_id.get(cur.parent_id)
+        return d
+
     edges: list[GraphEdge] = []
-    seen_edges: set[tuple[str, str, str]] = set()
+    seen_edges: set[tuple[str, str, str, str | None, str | None, bool]] = set()
     edge_seq = 0
 
-    def add_edge(src: str, dst: str, tensor_id: str | None, kind: str = "data", label: str | None = None, spec: TensorSpec | None = None):
+    def add_edge(
+        src: str,
+        dst: str,
+        tensor_id: str | None,
+        kind: str = "data",
+        label: str | None = None,
+        spec: TensorSpec | None = None,
+        source_port: str | None = None,
+        target_port: str | None = None,
+        is_boundary: bool = False,
+        arg_name: str | None = None,
+    ) -> GraphEdge | None:
         nonlocal edge_seq
         if src == dst or src not in nodes_by_id or dst not in nodes_by_id:
-            return
-        if is_ancestor(src, dst) or is_ancestor(dst, src):
-            return
-        key = (src, dst, kind)
+            return None
+        if not is_boundary and (is_ancestor(src, dst) or is_ancestor(dst, src)):
+            return None
+        key = (src, dst, kind, source_port, target_port, is_boundary)
         if key in seen_edges:
-            return
+            return None
         seen_edges.add(key)
         edge_seq += 1
-        edges.append(
-            GraphEdge(
-                id=f"e_{edge_seq}",
-                source=src,
-                target=dst,
-                tensor_id=tensor_id,
-                kind=kind,  # type: ignore[arg-type]
-                label=label,
-                shape=list(spec.shape) if spec else [],
-                sym_shape=list(spec.sym_shape) if spec else [],
-                dtype=spec.dtype if spec else None,
-            )
+        e = GraphEdge(
+            id=f"e_{edge_seq}",
+            source=src,
+            target=dst,
+            source_port=source_port,
+            target_port=target_port,
+            is_boundary=is_boundary,
+            tensor_id=tensor_id,
+            arg_name=arg_name,
+            kind=kind,  # type: ignore[arg-type]
+            label=label,
+            shape=list(spec.shape) if spec else [],
+            sym_shape=list(spec.sym_shape) if spec else [],
+            dtype=spec.dtype if spec else None,
         )
+        edges.append(e)
+        return e
 
-    # Map tensor_id -> ALL candidate producer node_ids (both direct op & enclosing modules that output it)
+    # Add explicit param -> op edges first
+    for p_nid, op_nid, pname, pshape, pdtype in param_node_edges:
+        if p_nid in nodes_by_id and op_nid in nodes_by_id:
+            sp = TensorSpec(tensor_id=f"param_t_{p_nid}", name=pname, shape=pshape, sym_shape=pshape, dtype=pdtype)
+            add_edge(p_nid, op_nid, sp.tensor_id, kind="param", label=pname, spec=sp, arg_name=pname)
+
+    # Map tensor_id -> ALL candidate producer node_ids
     tensor_to_producers: dict[str, list[str]] = defaultdict(list)
     for nid, n in nodes_by_id.items():
         for sp in n.outputs:
@@ -977,41 +1256,399 @@ def lift_trace_to_ir(
         if r and r not in tensor_to_producers[tid]:
             tensor_to_producers[tid].append(r)
 
-    def pick_best_producer(tid: str, dst_id: str) -> str | None:
+    def pick_best_producer(tid: str, dst_id: str, prefer_same_parent_only: bool = False) -> str | None:
         cands = [
-            c for c in tensor_to_producers.get(tid, [])
+            c
+            for c in tensor_to_producers.get(tid, [])
             if c != dst_id and c in nodes_by_id and not is_ancestor(c, dst_id) and not is_ancestor(dst_id, c)
         ]
         if not cands:
             return None
         dst_parent = nodes_by_id[dst_id].parent_id
-        # 1. Strongly prefer a direct sibling (same parent_id!) that is a module/repeat/io
         same_parent = [c for c in cands if nodes_by_id[c].parent_id == dst_parent]
         if same_parent:
-            same_parent.sort(key=lambda c: (0 if nodes_by_id[c].kind in ("module", "repeat", "io") else 1, nodes_by_id[c].is_plumbing))
+            same_parent.sort(
+                key=lambda c: (
+                    0 if nodes_by_id[c].kind in ("module", "repeat", "io") else 1,
+                    nodes_by_id[c].is_plumbing,
+                )
+            )
             return same_parent[0]
-        # 2. Otherwise pick the shallowest (highest-level module/repeat) producer rather than a buried inner op
-        def depth_of(x: str) -> int:
-            d = 0
-            cur = nodes_by_id.get(x)
-            while cur and cur.parent_id:
-                d += 1
-                cur = nodes_by_id.get(cur.parent_id)
-            return d
+        if prefer_same_parent_only:
+            return None
         cands.sort(key=lambda c: (depth_of(c), 0 if nodes_by_id[c].kind in ("module", "repeat", "io") else 1))
         return cands[0]
 
+    # Step 7a: Wire direct sibling & top-level dataflow edges (keeping container internals scoped!)
+    # If a child `dst` inside container `P` consumes a tensor produced OUTSIDE `P`,
+    # we will route it through `P`'s input port (`upstream -> P.in_port` and `P.in_port -> dst`)!
+    external_needed_inputs: dict[str, list[tuple[TensorSpec, str | None]]] = defaultdict(list)  # container_id -> [(spec, arg_name)]
+
     for nid, n in nodes_by_id.items():
+        arg_map = mod_arg_names_by_id.get(nid, {})
         for sp in n.inputs:
-            src = pick_best_producer(sp.tensor_id, nid)
-            if src and src != nid:
-                # Detect residual skip edge: feeding into an `add` residual op
+            src_same = pick_best_producer(sp.tensor_id, nid, prefer_same_parent_only=True)
+            if src_same is not None:
                 ekind = "skip" if (n.family == "residual" and n.glyph == "add" and len(n.inputs) >= 2) else "data"
-                add_edge(src, nid, sp.tensor_id, kind=ekind, spec=sp)
+                aname = arg_map.get(sp.tensor_id) or sp.name
+                add_edge(src_same, nid, sp.tensor_id, kind=ekind, spec=sp, arg_name=aname)
+                continue
+
+            # Producer is outside `n.parent_id`!
+            if n.parent_id is not None and n.parent_id in nodes_by_id:
+                # Record that parent container needs this tensor entering via an input port
+                external_needed_inputs[n.parent_id].append((sp, arg_map.get(sp.tensor_id) or sp.name))
+            else:
+                src_any = pick_best_producer(sp.tensor_id, nid, prefer_same_parent_only=False)
+                if src_any is not None:
+                    ekind = "skip" if (n.family == "residual" and n.glyph == "add" and len(n.inputs) >= 2) else "data"
+                    aname = arg_map.get(sp.tensor_id) or sp.name
+                    add_edge(src_any, nid, sp.tensor_id, kind=ekind, spec=sp, arg_name=aname)
+
+    # Propagate external_needed_inputs upward so nested containers also expose ports cleanly!
+    # Process deepest containers first.
+    container_ids = sorted(
+        [nid for nid, n in nodes_by_id.items() if n.children],
+        key=lambda x: -depth_of(x),
+    )
+    for cid in container_ids:
+        cnode = nodes_by_id[cid]
+        seen_in_tids = {sp.tensor_id for sp in cnode.inputs}
+        # Also ensure every externally needed input of a child is in cnode.inputs (or produced by a sibling of cnode)
+        for sp, aname in external_needed_inputs.get(cid, []):
+            if sp.tensor_id not in seen_in_tids:
+                # Check if produced inside cid (if so, no port needed)
+                inner_prod = [
+                    p for p in tensor_to_producers.get(sp.tensor_id, [])
+                    if p in nodes_by_id and is_ancestor(cid, p)
+                ]
+                if inner_prod:
+                    continue
+                seen_in_tids.add(sp.tensor_id)
+                cnode.inputs.append(sp)
+                if aname and sp.tensor_id not in mod_arg_names_by_id.setdefault(cid, {}):
+                    mod_arg_names_by_id[cid][sp.tensor_id] = aname
+                # Wire upstream -> cnode (or propagate up if upstream is outside cnode.parent_id)
+                src_same = pick_best_producer(sp.tensor_id, cid, prefer_same_parent_only=True)
+                if src_same is not None:
+                    add_edge(src_same, cid, sp.tensor_id, kind="data", spec=sp, arg_name=aname)
+                elif cnode.parent_id is not None and cnode.parent_id in nodes_by_id:
+                    external_needed_inputs[cnode.parent_id].append((sp, aname))
+                else:
+                    src_any = pick_best_producer(sp.tensor_id, cid, prefer_same_parent_only=False)
+                    if src_any is not None:
+                        add_edge(src_any, cid, sp.tensor_id, kind="data", spec=sp, arg_name=aname)
+
+    # Step 7b: Build explicit Input & Output Ports and intra-container boundary edges for every container!
+    # Helper: given a container `cid` and tensor_id `tid`, find direct children of `cid` that produce `tid`
+    def find_inner_producer_children(cid: str, tid: str) -> list[str]:
+        child_set = set(nodes_by_id[cid].children)
+        prods = [p for p in tensor_to_producers.get(tid, []) if p in child_set]
+        if prods:
+            # Prefer non-plumbing or module/repeat over raw plumbing
+            prods.sort(
+                key=lambda p: (
+                    nodes_by_id[p].is_plumbing,
+                    0 if nodes_by_id[p].kind in ("module", "repeat") else 1,
+                )
+            )
+            return [prods[0]]
+        # If producer is deeper inside a child, lift to direct child of `cid`
+        for p in tensor_to_producers.get(tid, []):
+            cur = p
+            while cur in nodes_by_id and nodes_by_id[cur].parent_id != cid:
+                cur = nodes_by_id[cur].parent_id or ""
+            if cur in child_set:
+                return [cur]
+        return []
+
+    # Build quick incoming/outgoing maps among direct siblings for plumbing traversal
+    for cid in container_ids:
+        cnode = nodes_by_id[cid]
+        child_ids = [ch for ch in cnode.children if ch in nodes_by_id]
+        if not child_ids:
+            continue
+        child_set = set(child_ids)
+
+        # --- INPUT PORTS ---
+        in_port_by_tid: dict[str, PortSpec] = {}
+        arg_map = mod_arg_names_by_id.get(cid, {})
+        for idx, sp in enumerate(cnode.inputs):
+            if sp.tensor_id in in_port_by_tid:
+                continue
+            # Check which direct children consume this tensor_id
+            consumers = [
+                ch for ch in child_ids
+                if any(isp.tensor_id == sp.tensor_id for isp in nodes_by_id[ch].inputs)
+            ]
+            if not consumers:
+                continue
+            raw_nm = arg_map.get(sp.tensor_id) or sp.name
+            pname = _short_port_name(raw_nm, f"in_{len(in_port_by_tid)}")
+            pid = f"in:{len(in_port_by_tid)}"
+            port = PortSpec(
+                id=pid,
+                name=pname,
+                direction="in",
+                tensor_id=sp.tensor_id,
+                shape=list(sp.shape),
+                sym_shape=list(sp.sym_shape),
+                dtype=sp.dtype,
+            )
+            cnode.input_ports.append(port)
+            in_port_by_tid[sp.tensor_id] = port
+            for ch in consumers:
+                add_edge(
+                    cid,
+                    ch,
+                    sp.tensor_id,
+                    kind="data",
+                    spec=sp,
+                    source_port=pid,
+                    is_boundary=True,
+                    arg_name=pname,
+                )
+
+        # Attach target_port onto external incoming edges targeting `cid`
+        for e in edges:
+            if not e.is_boundary and e.target == cid and e.tensor_id in in_port_by_tid:
+                p = in_port_by_tid[e.tensor_id]
+                e.target_port = p.id
+                if not e.arg_name:
+                    e.arg_name = p.name
+
+        # --- OUTPUT PORTS ---
+        # For repeat nodes, internal children produced `_template_out_tids` (from layer 0) while
+        # external downstream consumers consume `cnode.outputs` (from last folded layer).
+        template_out_tids: list[str] = list(cnode.op_attrs.pop("_template_out_tids", []))
+        out_port_by_ext_tid: dict[str, PortSpec] = {}
+
+        for idx, sp in enumerate(cnode.outputs):
+            inner_tid = template_out_tids[idx] if idx < len(template_out_tids) else sp.tensor_id
+            prods = find_inner_producer_children(cid, inner_tid)
+            if not prods and inner_tid != sp.tensor_id:
+                prods = find_inner_producer_children(cid, sp.tensor_id)
+            if not prods:
+                continue
+            if sp.tensor_id in out_port_by_ext_tid:
+                continue
+            pname = _short_port_name(sp.name, f"out_{len(out_port_by_ext_tid)}" if len(cnode.outputs) > 1 else "out")
+            pid = f"out:{len(out_port_by_ext_tid)}"
+            port = PortSpec(
+                id=pid,
+                name=pname,
+                direction="out",
+                tensor_id=sp.tensor_id,
+                shape=list(sp.shape),
+                sym_shape=list(sp.sym_shape),
+                dtype=sp.dtype,
+            )
+            cnode.output_ports.append(port)
+            out_port_by_ext_tid[sp.tensor_id] = port
+            for pr in prods:
+                add_edge(
+                    pr,
+                    cid,
+                    inner_tid,
+                    kind="data",
+                    spec=sp,
+                    target_port=pid,
+                    is_boundary=True,
+                    arg_name=pname,
+                )
+
+        # Attach source_port onto external outgoing edges leaving `cid`
+        for e in edges:
+            if not e.is_boundary and e.source == cid and e.tensor_id in out_port_by_ext_tid:
+                p = out_port_by_ext_tid[e.tensor_id]
+                e.source_port = p.id
+                if not e.arg_name:
+                    e.arg_name = p.name
+
+    # Step 7c: Handle unconsumed dead-end ops (e.g. SSM recurrent state update when use_cache=False,
+    # or auxiliary unused intermediates) so Clean View has ZERO hanging nodes!
+    # Build raw adjacency (including boundary edges)
+    def _prune_or_wire_dead_ends() -> None:
+        # Repeat until fixed point
+        for _ in range(8):
+            out_edges_by_src: dict[str, list[GraphEdge]] = defaultdict(list)
+            for e in edges:
+                if e.kind == "tied_weight":
+                    continue
+                out_edges_by_src[e.source].append(e)
+
+            changed = False
+            for nid, n in nodes_by_id.items():
+                if n.kind in ("io", "param") or n.is_plumbing:
+                    continue
+                if n.children:
+                    continue  # containers handled via output_ports / external edges
+                # Check if `n` can reach any non-plumbing sibling, container output boundary, or root output
+                q: deque[str] = deque([nid])
+                visited: set[str] = {nid}
+                reaches_live = False
+                while q:
+                    cur = q.popleft()
+                    for e in out_edges_by_src.get(cur, []):
+                        dst = e.target
+                        if e.is_boundary and dst == n.parent_id:
+                            reaches_live = True
+                            break
+                        dn = nodes_by_id.get(dst)
+                        if dn is None:
+                            continue
+                        if dn.kind == "io" or not dn.is_plumbing:
+                            reaches_live = True
+                            break
+                        if dst not in visited:
+                            visited.add(dst)
+                            q.append(dst)
+                    if reaches_live:
+                        break
+
+                if not reaches_live:
+                    parent = nodes_by_id.get(n.parent_id) if n.parent_id else None
+                    # If this is an SSM/DeltaNet recurrent state update (e.g., last_recurrent_state),
+                    # wire it explicitly to a `state_out` port on the SSM container!
+                    if parent is not None and parent.family == "ssm" and n.kind == "op" and n.outputs:
+                        state_pid = "out:state"
+                        if not any(p.id == state_pid for p in parent.output_ports):
+                            sp = n.outputs[0]
+                            parent.output_ports.append(
+                                PortSpec(
+                                    id=state_pid,
+                                    name="state_out",
+                                    direction="out",
+                                    tensor_id=sp.tensor_id,
+                                    shape=list(sp.shape),
+                                    sym_shape=list(sp.sym_shape),
+                                    dtype=sp.dtype,
+                                )
+                            )
+                        add_edge(
+                            nid,
+                            parent.id,
+                            n.outputs[0].tensor_id,
+                            kind="state",
+                            spec=n.outputs[0],
+                            target_port=state_pid,
+                            is_boundary=True,
+                            arg_name="state_out",
+                        )
+                        changed = True
+                    elif n.kind == "op":
+                        # Unused auxiliary op under current trace mode (e.g., unused mask / unused branch):
+                        # mark plumbing so Clean View stays 100% live and connected.
+                        n.is_plumbing = True
+                        changed = True
+            if not changed:
+                break
+
+    _prune_or_wire_dead_ends()
+
+    # Also mark any clean op whose inputs ONLY come from dead/unconnected plumbing as plumbing
+    for _ in range(4):
+        in_edges_by_dst: dict[str, list[GraphEdge]] = defaultdict(list)
+        for e in edges:
+            if e.kind == "tied_weight":
+                continue
+            in_edges_by_dst[e.target].append(e)
+        changed = False
+        for nid, n in nodes_by_id.items():
+            if n.kind != "op" or n.is_plumbing:
+                continue
+            # Check backwards reachability to any live source (io, param, non-plumbing node, or container input boundary)
+            q: deque[str] = deque([nid])
+            visited: set[str] = {nid}
+            has_live_src = False
+            while q:
+                cur = q.popleft()
+                for e in in_edges_by_dst.get(cur, []):
+                    src = e.source
+                    if e.is_boundary and src == n.parent_id:
+                        has_live_src = True
+                        break
+                    sn = nodes_by_id.get(src)
+                    if sn is None:
+                        continue
+                    if sn.kind in ("io", "param") or not sn.is_plumbing:
+                        has_live_src = True
+                        break
+                    if src not in visited:
+                        visited.add(src)
+                        q.append(src)
+                if has_live_src:
+                    break
+            if not has_live_src:
+                n.is_plumbing = True
+                changed = True
+        if not changed:
+            break
+
+    # Step 7d: For any clean module (e.g. T5 relative_attention_bias Embedding) whose only input came from
+    # constant index ops (arange/bucket -> plumbing with no live data ancestor), attach an explicit
+    # `pos_idx` param/index source chip so `in_degree >= 1`!
+    in_edges_final: dict[str, list[GraphEdge]] = defaultdict(list)
+    for e in edges:
+        if e.kind != "tied_weight":
+            in_edges_final[e.target].append(e)
+
+    for nid, n in list(nodes_by_id.items()):
+        if n.kind != "module" or n.is_plumbing or n.children:
+            continue
+        q_in: deque[str] = deque([nid])
+        vis_in: set[str] = {nid}
+        has_live = False
+        while q_in:
+            cur = q_in.popleft()
+            for e in in_edges_final.get(cur, []):
+                if e.is_boundary and e.source == n.parent_id:
+                    has_live = True
+                    break
+                sn = nodes_by_id.get(e.source)
+                if sn is None:
+                    continue
+                if sn.kind in ("io", "param") or not sn.is_plumbing:
+                    has_live = True
+                    break
+                if e.source not in vis_in:
+                    vis_in.add(e.source)
+                    q_in.append(e.source)
+            if has_live:
+                break
+        if not has_live:
+            p_nid = f"param.{nid}.pos_idx"
+            in_sp = n.inputs[0] if n.inputs else TensorSpec(tensor_id=f"idx_{nid}", name="pos_idx", shape=[], sym_shape=[], dtype="int64")
+            p_spec = TensorSpec(
+                tensor_id=f"param_t_{p_nid}",
+                name="pos_idx",
+                shape=list(in_sp.shape),
+                sym_shape=list(in_sp.sym_shape),
+                dtype=in_sp.dtype,
+            )
+            p_node = GraphNode(
+                id=p_nid,
+                kind="param",
+                label="pos_idx",
+                subtitle=format_shape_comment(p_spec.shape, p_spec.sym_shape) or in_sp.dtype,
+                family="param",
+                visual_shape="param",
+                parent_id=n.parent_id,
+                outputs=[p_spec],
+                source_refs=list(n.source_refs[:1]),
+            )
+            nodes_by_id[p_nid] = p_node
+            if n.parent_id and n.parent_id in nodes_by_id:
+                ch = nodes_by_id[n.parent_id].children
+                idx = ch.index(nid) if nid in ch else len(ch)
+                ch.insert(idx, p_nid)
+            else:
+                root_children.insert(0, p_nid)
+            add_edge(p_nid, nid, p_spec.tensor_id, kind="param", label="pos_idx", spec=p_spec, arg_name="pos_idx")
 
     # Fallback sequential edges if static_fallback mode produced no tensor edges
     if trace_mode == "static_fallback" and not edges:
-        def wire_sequential(cids: list[str]):
+        def wire_sequential(cids: list[str]) -> None:
             prev = None
             for cid in cids:
                 if cid in nodes_by_id and nodes_by_id[cid].children:
@@ -1028,10 +1665,10 @@ def lift_trace_to_ir(
         if r_src and r_dst and r_src != r_dst:
             add_edge(r_src, r_dst, None, kind="tied_weight", label="tied")
 
-    # 8. Bottom-up metric aggregation & expandability flags
+    # 8. Bottom-up HW-independent metric aggregation (zero double-counting!)
     def aggregate_metrics(nid: str) -> NodeMetrics:
         n = nodes_by_id[nid]
-        n.is_expandable = any(cid in nodes_by_id for cid in n.children)
+        n.is_expandable = any(cid in nodes_by_id and not nodes_by_id[cid].is_plumbing for cid in n.children)
         if not n.children:
             return n.metrics
 
@@ -1040,19 +1677,49 @@ def lift_trace_to_ir(
         act_p = own.active_params
         flops_tok = own.flops_per_token
         flops_quad = own.flops_quadratic_coeff
+        is_causal = own.is_causal_attention
+        kv_elems = own.kv_elems_per_token
         kv_b = own.kv_bytes_per_token
+        kv_win = own.kv_window_size
+        state_b = own.state_bytes_per_seq
         w_bytes = own.weight_bytes
+        act_w_bytes = own.active_weight_bytes
+        moe_tot_b = own.moe_total_expert_bytes
+        moe_n = own.moe_num_experts
+        moe_k = own.moe_top_k
+        gemms = list(own.gemm_shapes)
+
+        # If this module already owns its own compute FLOPs (e.g. Experts 3D params),
+        # don't double-add primitive child `op` FLOPs (like grouped_mm) on top of it!
+        own_handles_ops = own.flops_per_token > 0 or own.flops_quadratic_coeff > 0
 
         for cid in n.children:
             if cid not in nodes_by_id:
                 continue
+            cn = nodes_by_id[cid]
             cm = aggregate_metrics(cid)
+            if cn.kind == "param":
+                continue
             tot_p += cm.total_params
             act_p += cm.active_params
-            flops_tok += cm.flops_per_token
-            flops_quad += cm.flops_quadratic_coeff
-            kv_b += cm.kv_bytes_per_token
             w_bytes += cm.weight_bytes
+            act_w_bytes += cm.active_weight_bytes
+            kv_elems += cm.kv_elems_per_token
+            kv_b += cm.kv_bytes_per_token
+            state_b += cm.state_bytes_per_seq
+            moe_tot_b += cm.moe_total_expert_bytes
+            if cm.moe_num_experts > 0 and moe_n == 0:
+                moe_n = cm.moe_num_experts
+                moe_k = cm.moe_top_k
+            if cm.kv_window_size is not None and kv_win is None:
+                kv_win = cm.kv_window_size
+            if cm.flops_quadratic_coeff > 0:
+                flops_quad += cm.flops_quadratic_coeff
+                is_causal = cm.is_causal_attention
+            if cn.kind in ("module", "repeat") or not own_handles_ops:
+                flops_tok += cm.flops_per_token
+            if cn.kind in ("module", "repeat") and len(gemms) < 8:
+                gemms.extend(cm.gemm_shapes[: max(0, 8 - len(gemms))])
 
         mult = max(1, n.repeat_count)
         n.metrics = NodeMetrics(
@@ -1060,39 +1727,47 @@ def lift_trace_to_ir(
             active_params=act_p * mult,
             flops_per_token=flops_tok * mult,
             flops_quadratic_coeff=flops_quad * mult,
+            is_causal_attention=is_causal,
+            activation_elems_per_token=own.activation_elems_per_token,
+            activation_bytes_per_token=own.activation_bytes_per_token,
+            kv_elems_per_token=kv_elems * mult,
             kv_bytes_per_token=kv_b * mult,
+            kv_window_size=kv_win,
+            state_bytes_per_seq=state_b * mult,
             weight_bytes=w_bytes * mult,
+            active_weight_bytes=act_w_bytes * mult,
+            moe_total_expert_bytes=moe_tot_b * mult,
+            moe_num_experts=moe_n,
+            moe_top_k=moe_k,
+            gemm_shapes=gemms,
         )
         return n.metrics
 
     total_model_params = 0
     active_model_params = 0
+    total_weight_bytes = 0
+    active_weight_bytes = 0
     for cid in root_children:
         if cid in nodes_by_id:
             m = aggregate_metrics(cid)
             total_model_params += m.total_params
             active_model_params += m.active_params
+            total_weight_bytes += m.weight_bytes
+            active_weight_bytes += m.active_weight_bytes
 
-    # Cross-check total params directly from model (exact ground truth excluding tied duplicates)
+    # Transparent ground-truth parameter audit (NEVER silently hide untraced params!)
     exact_total_params = sum(p.numel() for p in {id(p): p for p in model.parameters()}.values())
-    if exact_total_params > total_model_params:
-        total_model_params = exact_total_params
-        if active_model_params == 0:
-            active_model_params = exact_total_params
+    untraced_params = max(0, exact_total_params - total_model_params)
+    if untraced_params > 0:
+        trace.warnings.append(
+            f"Parameter audit: {untraced_params:,} model parameters were not executed during forward trace."
+        )
 
-    # 9. Build line_index for bi-directional CodeMirror <-> Diagram sync + inline shape ghosts
+    weight_dtype_summary, dtype_source = _summarize_weight_dtypes(nodes_by_id, root_children)
+
+    # 9. Build multi-file line_index (preserving impl + call refs!)
     line_index: dict[str, dict[str, LineAnnotation]] = defaultdict(dict)
-
-    # Order nodes from deepest (most specific op/leaf) to shallowest so deepest node wins annotation
-    def node_depth(nid: str) -> int:
-        d = 0
-        cur = nodes_by_id.get(nid)
-        while cur and cur.parent_id:
-            d += 1
-            cur = nodes_by_id.get(cur.parent_id)
-        return d
-
-    ordered_nodes = sorted(nodes_by_id.values(), key=lambda x: (-node_depth(x.id), x.kind == "op"))
+    ordered_nodes = sorted(nodes_by_id.values(), key=lambda x: (-depth_of(x.id), x.kind == "op"))
     for n in ordered_nodes:
         out_comment = (
             format_shape_comment(n.outputs[0].shape, n.outputs[0].sym_shape)
@@ -1101,8 +1776,7 @@ def lift_trace_to_ir(
         )
         for ref in n.source_refs:
             fmap = line_index[ref.file]
-            # For op / call single-line refs, index that exact line + shape ghost
-            if ref.role in ("op", "call") and ref.end_line - ref.start_line <= 3:
+            if ref.role in ("impl", "op", "call") and ref.end_line - ref.start_line <= 3:
                 for ln in range(ref.start_line, ref.end_line + 1):
                     key = str(ln)
                     ann = fmap.get(key)
@@ -1115,7 +1789,6 @@ def lift_trace_to_ir(
                         ann.shape_annotation = out_comment
                         ann.op_label = n.label
             elif ref.role in ("definition", "init"):
-                # Index the class/method header line so clicking class/def maps to the module
                 key = str(ref.start_line)
                 ann = fmap.get(key)
                 if ann is None:
@@ -1124,11 +1797,11 @@ def lift_trace_to_ir(
                 if n.id not in ann.node_ids:
                     ann.node_ids.append(n.id)
 
-    # Serialize nodes in deterministic order (root_children DFS order)
+    # Serialize nodes in deterministic DFS order
     ordered_node_list: list[GraphNode] = []
     visited_out: set[str] = set()
 
-    def emit_dfs(nid: str):
+    def emit_dfs(nid: str) -> None:
         if nid in visited_out or nid not in nodes_by_id:
             return
         visited_out.add(nid)
@@ -1139,18 +1812,17 @@ def lift_trace_to_ir(
 
     for cid in root_children:
         emit_dfs(cid)
-    # Include any remaining unvisited nodes just in case
     for nid, n in nodes_by_id.items():
         if nid not in visited_out:
             ordered_node_list.append(n)
 
-    # Safe JSON-serializable config dict
     cfg_dict: dict[str, Any] = {}
     if hasattr(config, "to_dict"):
         try:
             raw_cfg = config.to_dict()
             cfg_dict = {
-                k: v for k, v in raw_cfg.items()
+                k: v
+                for k, v in raw_cfg.items()
                 if isinstance(v, (str, int, float, bool, list, dict, type(None)))
             }
         except Exception:
@@ -1167,15 +1839,21 @@ def lift_trace_to_ir(
         trace_warnings=list(trace.warnings),
         batch_size=batch_size,
         seq_len=seq_len,
+        activation_dtype=act_dtype,
+        weight_dtype_summary=weight_dtype_summary,
+        dtype_source=dtype_source,
         config=cfg_dict,
         total_params=total_model_params,
         active_params=active_model_params or total_model_params,
+        total_weight_bytes=total_weight_bytes,
+        active_weight_bytes=active_weight_bytes,
+        untraced_params=untraced_params,
         checkpoint=ckpt_meta.summary,
         named_axes=extract_named_axes(config, batch_size, seq_len),
     )
 
     return ModelIR(
-        schema_version="1.0",
+        schema_version="2.0",
         model=meta,
         sources=dict(source_mapper.sources),
         nodes=ordered_node_list,
