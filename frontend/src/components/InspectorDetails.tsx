@@ -431,6 +431,13 @@ const TensorListRow: React.FC<{
   const { names, nums, hasSym } = evalShapeParts(tensor.shape, tensor.sym_shape, whatIf);
   const { bytes } = evalTensorBytes(tensor.shape, tensor.sym_shape, tensor.dtype, whatIf);
   const lbl = portName || tensor.name || (direction === 'in' ? 'input' : 'output');
+  const isControl = direction === 'in' && tensor.role === 'control';
+  const badgeText = isControl ? 'CTRL' : direction === 'in' ? 'IN' : 'OUT';
+  const badgeStyle = isControl
+    ? { background: 'var(--bg-subtle)', color: 'var(--ink-muted)' }
+    : direction === 'in'
+    ? { background: 'var(--accent-blue-soft)', color: 'var(--accent-blue)' }
+    : { background: 'var(--fam-output-fill)', color: 'var(--accent-teal)' };
 
   return (
     <div className="py-1.5 px-4 flex flex-col gap-0.5">
@@ -438,12 +445,9 @@ const TensorListRow: React.FC<{
         <div className="flex items-center gap-1.5 min-w-0">
           <span
             className="text-[9.5px] font-mono-code font-semibold px-1 py-[1px] rounded shrink-0"
-            style={{
-              background: direction === 'in' ? 'var(--accent-blue-soft)' : 'var(--fam-output-fill)',
-              color: direction === 'in' ? 'var(--accent-blue)' : 'var(--accent-teal)',
-            }}
+            style={badgeStyle}
           >
-            {direction === 'in' ? 'IN' : 'OUT'}
+            {badgeText}
           </span>
           <span className="font-mono-code text-[11.5px] font-medium text-[var(--ink-primary)] truncate">
             {lbl}

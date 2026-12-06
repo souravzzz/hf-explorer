@@ -181,6 +181,10 @@ export function evalShapeParts(
       const k = parseInt(s.slice(2), 10) || 0;
       names.push(s);
       nums.push(S + k);
+    } else if (s.startsWith('S-')) {
+      const k = parseInt(s.slice(2), 10) || 0;
+      names.push(s);
+      nums.push(Math.max(0, S - k));
     } else if (s.startsWith('pad(S,') && s.endsWith(')')) {
       const c = parseInt(s.slice(6, -1), 10) || 64;
       names.push(s);

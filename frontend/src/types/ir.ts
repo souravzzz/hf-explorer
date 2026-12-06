@@ -28,9 +28,12 @@ export type NodeKind = 'io' | 'param' | 'module' | 'repeat' | 'op';
 
 export type DtypeSource = 'checkpoint' | 'quant_config' | 'config_dtype' | 'meta_default';
 
+export type TensorRole = 'activation' | 'weight' | 'control';
+
 export interface TensorSpec {
   tensor_id: string;
   name?: string | null;
+  role?: TensorRole;
   shape: number[];
   sym_shape: (string | number)[];
   dtype: string;

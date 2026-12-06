@@ -33,12 +33,14 @@ from ..schema import (
     SemanticFamily,
     SourceKind,
     TaskArchetype,
+    TensorRole,
     TensorSpec,
     TraceMode,
     VisualShape,
 )
-from .meta_tracer import RawTrace, TracedModuleEvent
+from .meta_tracer import RawTrace, TracedModuleEvent, TracedOpEvent
 from .metrics import (
+    apply_op_parameters_metrics,
     collect_direct_parameters,
     conv1d_linear_dims,
     estimate_leaf_metrics,
@@ -544,6 +546,20 @@ def _structural_signature(
         for cid in n.children
         if cid in nodes_by_id and nodes_by_id[cid].kind == "module"
     )
+    op_param_sigs = tuple(
+        (
+            nodes_by_id[cid].op_name,
+            tuple(
+                (tuple(p.shape), p.logical_dtype, p.storage_dtype, p.pack_factor, p.total_bytes, bool(p.tied_to))
+                for p in nodes_by_id[cid].parameters
+            ),
+        )
+        for cid in n.children
+        if cid in nodes_by_id
+        and nodes_by_id[cid].kind == "op"
+        and not nodes_by_id[cid].is_plumbing
+        and nodes_by_id[cid].parameters
+    )
     param_sigs = tuple(
         (tuple(p.shape), p.logical_dtype, p.storage_dtype, p.pack_factor, p.total_bytes, bool(p.tied_to))
         for p in n.parameters
@@ -556,6 +572,7 @@ def _structural_signature(
         n.metrics.kv_elems_per_token,
         n.metrics.state_bytes_per_seq,
         param_sigs,
+        op_param_sigs,
         child_sigs,
     )
 
@@ -696,6 +713,9 @@ def lift_trace_to_ir(
 ) -> ModelIR:
     executed_mod_paths = {ev.module_path for ev in trace.modules}
     tied_canonical, tied_mod_pairs = _detect_tied_weights(model, executed_mod_paths=executed_mod_paths)
+    tied_aliases: dict[int, list[str]] = defaultdict(list)
+    for _pname, _p in model.named_parameters(remove_duplicate=False):
+        tied_aliases[id(_p)].append(_pname)
     model_params_by_name: dict[str, torch.nn.Parameter] = dict(model.named_parameters(remove_duplicate=False))
     attached_param_names: set[str] = set()
     nodes_by_id: dict[str, GraphNode] = {}
@@ -726,7 +746,39 @@ def lift_trace_to_ir(
                 act_dtype = dt
                 break
 
-    def enrich_spec(sp: TensorSpec, context_family: str | None = None) -> TensorSpec:
+    _token_id_arg_names = {"input_ids", "decoder_input_ids", "token_type_ids"}
+    _control_arg_names = {
+        "offs",
+        "attention_mask",
+        "decoder_attention_mask",
+        "causal_mask",
+        "attn_mask",
+        "position_ids",
+        "cache_position",
+        "top_k_index",
+        "topk_indices",
+        "router_indices",
+        "selected_experts",
+        "expert_ids",
+        "index",
+        "indices",
+    }
+
+    def classify_role(arg_name: str | None, dtype: str) -> TensorRole:
+        nm = (arg_name or "").strip().lower()
+        if nm in _token_id_arg_names:
+            return "activation"
+        if nm in _control_arg_names or nm.endswith(("_mask", "_index", "_indices", "_ids", "_offs")):
+            return "control"
+        if dtype in ("int64", "int32", "int16", "uint8", "bool"):
+            return "control"
+        return "activation"
+
+    def enrich_spec(
+        sp: TensorSpec,
+        context_family: str | None = None,
+        arg_name: str | None = None,
+    ) -> TensorSpec:
         sh2 = probe2_shapes.get(sp.tensor_id) if probe2_shapes else None
         sym = solve_symbolic_shape_dual(
             shape1=sp.shape,
@@ -741,9 +793,11 @@ def lift_trace_to_ir(
             context_family=context_family,
         )
         concrete = eval_concrete_shape(sym, sp.shape, batch_size, seq_len, decoder_seq_len=decoder_seq_len)
+        resolved_name = arg_name if arg_name is not None else sp.name
         return TensorSpec(
             tensor_id=sp.tensor_id,
-            name=sp.name,
+            name=resolved_name,
+            role=classify_role(resolved_name, sp.dtype),
             shape=concrete,
             sym_shape=sym,
             dtype=sp.dtype,
@@ -770,11 +824,20 @@ def lift_trace_to_ir(
 
     # 2. Build module nodes
     mod_events_by_id: dict[str, TracedModuleEvent] = {}
+    mod_meta_by_id: dict[str, tuple[SemanticFamily, bool, bool]] = {}  # node_id -> (family, is_moe_exp, is_cross)
     mod_arg_names_by_id: dict[str, dict[str, str]] = {}  # node_id -> {tensor_id: arg_name}
     for ev in trace.modules:
         mod_events_by_id[ev.event_id] = ev
         label, subtitle, badges, family, vshape, glyph, is_moe_exp, is_cross = _classify_module(ev, config)
-        in_specs = [enrich_spec(s, context_family=family) for s in ev.inputs]
+        mod_meta_by_id[ev.event_id] = (family, is_moe_exp, is_cross)
+        in_specs = [
+            enrich_spec(
+                s,
+                context_family=family,
+                arg_name=(ev.input_arg_names[idx] if idx < len(ev.input_arg_names) else None),
+            )
+            for idx, s in enumerate(ev.inputs)
+        ]
         out_specs = [enrich_spec(s, context_family=family) for s in ev.outputs]
         params = collect_direct_parameters(
             ev.module,
@@ -783,6 +846,7 @@ def lift_trace_to_ir(
             ckpt_meta,
             config_dtype=config_dtype,
             quant_cfg=quant_cfg,
+            tied_aliases=tied_aliases,
         )
         for p in params:
             attached_param_names.add(p.name)
@@ -848,6 +912,7 @@ def lift_trace_to_ir(
         torch.nn.Conv2d,
     )
     op_redirect: dict[str, str] = {}
+    op_events_by_id: dict[str, TracedOpEvent] = {}
     param_node_edges: list[tuple[str, str, TensorSpec]] = []  # (param_nid, op_nid, param_spec)
 
     for op in trace.ops:
@@ -856,15 +921,33 @@ def lift_trace_to_ir(
             op_redirect[op.event_id] = parent_ev.event_id
             continue
 
+        op_events_by_id[op.event_id] = op
         op_low = op.op_name.lower()
-        parent_fam = nodes_by_id[op.parent_event_id].family if (op.parent_event_id and op.parent_event_id in nodes_by_id) else None
+        parent_node = nodes_by_id.get(op.parent_event_id) if op.parent_event_id else None
+        parent_fam = parent_node.family if parent_node is not None else None
+        parent_is_moe = mod_meta_by_id.get(op.parent_event_id, ("structure", False, False))[1] if op.parent_event_id else False
+        parent_leaf = (parent_node.module_path or parent_node.label).split(".")[-1] if parent_node is not None else None
         out_specs = [enrich_spec(s, context_family=parent_fam) for s in op.outputs]
-        in_specs = [enrich_spec(s, context_family=parent_fam) for s in op.inputs]
+        in_specs = [
+            enrich_spec(
+                s,
+                context_family=parent_fam,
+                arg_name=(op.input_arg_names[idx] if idx < len(op.input_arg_names) else None),
+            )
+            for idx, s in enumerate(op.inputs)
+        ]
+        op_arg_map: dict[str, str] = {}
+        for sp, aname in zip(op.inputs, op.input_arg_names):
+            if aname and sp.tensor_id not in op_arg_map:
+                op_arg_map[sp.tensor_id] = aname
+        if op_arg_map:
+            mod_arg_names_by_id[op.event_id] = op_arg_map
+
         is_mask_util = bool(op.source_refs and any("masking_utils" in r.file for r in op.source_refs))
         is_integer_index_op = bool(
             out_specs and all(s.dtype in ("int64", "int32", "int16", "uint8", "bool") for s in out_specs)
         )
-        is_no_input_const = (not in_specs) and (not op.param_inputs)
+        is_no_input_const = (not in_specs) and (not op.param_inputs) and (not op.buffer_inputs)
         is_plumbing = (
             is_mask_util
             or is_integer_index_op
@@ -882,15 +965,18 @@ def lift_trace_to_ir(
             is_plumbing = True if (is_mask_util or is_integer_index_op or is_no_input_const or op_low in _PLUMBING_OPS) else is_plumbing
 
         op_metrics = estimate_op_metrics(op.op_name, op.all_in_shapes, out_specs, b1, s1)
-        # Attach parameters from uninvoked submodules used directly by functional ops
-        # (e.g. Qwen4 DeltaNet calling `F.conv1d(x, self.conv1d.weight)` directly!)
+        # Attach parameters from uninvoked submodules used directly by functional compute ops
+        # (e.g. Qwen4 DeltaNet calling `F.conv1d(x, self.conv1d.weight.squeeze(1).unsqueeze(1))`).
+        # Plumbing ops (squeeze, unsqueeze, transpose, etc.) NEVER own parameters!
         op_direct_params = []
-        if op.param_inputs:
+        if op.param_inputs and not is_plumbing:
             from ..safetensors_meta import resolve_param_storage
             from ..schema import ParameterInfo
+            seen_pin_names: set[str] = set()
             for pin in op.param_inputs:
-                if pin.name in attached_param_names:
+                if pin.name in attached_param_names or pin.name in seen_pin_names:
                     continue
+                seen_pin_names.add(pin.name)
                 raw_p = model_params_by_name.get(pin.name)
                 if raw_p is None:
                     continue
@@ -929,13 +1015,15 @@ def lift_trace_to_ir(
                     quant_meta=resolved.quant_meta,
                 )
                 op_direct_params.append(pinfo)
-                if tied_to is None:
-                    op_metrics.total_params += pinfo.num_params
-                    op_metrics.active_params += pinfo.num_params
-                    op_metrics.weight_bytes += pinfo.total_bytes
-                op_metrics.active_weight_bytes += pinfo.total_bytes
-                if op_low == "conv1d" and op_metrics.flops_per_token == 0 and len(raw_p.shape) == 3:
-                    op_metrics.flops_per_token += float(2 * raw_p.shape[0] * raw_p.shape[1] * raw_p.shape[2])
+            if op_direct_params:
+                op_metrics = apply_op_parameters_metrics(
+                    op_metrics,
+                    op.op_name,
+                    op_direct_params,
+                    config,
+                    is_moe_experts=parent_is_moe,
+                    parent_leaf=parent_leaf,
+                )
 
         subtitle = None
         if op_metrics.gemm_shapes:
@@ -972,8 +1060,9 @@ def lift_trace_to_ir(
         # If a non-plumbing op has no activation inputs but consumes learned parameters/buffers
         # (e.g., `1 + self.weight` in Gemma3/Qwen4 RMSNorm or `exp(self.A_log)` in DeltaNet),
         # emit an explicit compact `kind="param"` source chip so `in_degree >= 1`!
-        if not is_plumbing and not in_specs and op.param_inputs:
-            p_in = op.param_inputs[0]
+        source_pins = op.param_inputs or op.buffer_inputs
+        if not is_plumbing and not in_specs and source_pins:
+            p_in = source_pins[0]
             short_p = p_in.name.split(".")[-1]
             p_nid = f"param.{op.parent_event_id or 'root'}.{short_p}"
             if p_nid not in nodes_by_id:
@@ -984,6 +1073,7 @@ def lift_trace_to_ir(
                 p_spec = TensorSpec(
                     tensor_id=f"param_t_{p_nid}",
                     name=short_p,
+                    role="weight",
                     shape=list(p_in.shape),
                     sym_shape=p_sym_shape,
                     dtype=p_in.dtype,
@@ -1010,6 +1100,73 @@ def lift_trace_to_ir(
             else:
                 p_spec = nodes_by_id[p_nid].outputs[0]
             param_node_edges.append((p_nid, op.event_id, p_spec))
+
+    # 3b. Leaf-first parameter delegation: move container parameters down to the deepest
+    # unambiguous visible compute op that consumes them (e.g. Experts -> GroupedMM,
+    # Router -> Linear, RMSNorm -> rms_norm/mul, DeltaNet -> add/exp). Containers aggregate.
+    for mod_id, mod_ev in mod_events_by_id.items():
+        mod_node = nodes_by_id.get(mod_id)
+        if mod_node is None or not mod_node.parameters or not mod_node.children:
+            continue
+        consumers_by_pname: dict[str, list[str]] = defaultdict(list)
+        for cid in mod_node.children:
+            cn = nodes_by_id.get(cid)
+            if cn is None or cn.kind != "op" or cn.is_plumbing:
+                continue
+            op_ev = op_events_by_id.get(cid)
+            if op_ev is None or not op_ev.param_inputs:
+                continue
+            for pname in {pin.name for pin in op_ev.param_inputs}:
+                consumers_by_pname[pname].append(cid)
+
+        remaining_params = []
+        delegated_ops: set[str] = set()
+        for pinfo in mod_node.parameters:
+            consumers = consumers_by_pname.get(pinfo.name, [])
+            if len(consumers) == 1:
+                target_op = nodes_by_id[consumers[0]]
+                target_op.parameters.append(pinfo)
+                delegated_ops.add(consumers[0])
+            else:
+                remaining_params.append(pinfo)
+
+        if not delegated_ops:
+            continue
+
+        mod_node.parameters = remaining_params
+        mod_fam, mod_is_moe, mod_is_cross = mod_meta_by_id[mod_id]
+        mod_leaf = (mod_node.module_path or mod_node.label).split(".")[-1]
+        for op_id in delegated_ops:
+            op_node = nodes_by_id[op_id]
+            op_node.metrics = apply_op_parameters_metrics(
+                op_node.metrics,
+                op_node.op_name or "",
+                op_node.parameters,
+                config,
+                is_moe_experts=mod_is_moe,
+                parent_leaf=mod_leaf,
+            )
+            if (op_node.op_name or "").lower() in ("grouped_mm", "_grouped_mm") and op_node.parameters:
+                p_leaf = max(op_node.parameters, key=lambda x: x.num_params).name.split(".")[-1]
+                op_node.label = f"GroupedMM ({p_leaf})"
+                if op_node.metrics.gemm_shapes:
+                    g = op_node.metrics.gemm_shapes[0]
+                    op_node.subtitle = f"K={g.k} → N={g.n}"
+
+        mod_node.metrics = estimate_leaf_metrics(
+            mod_ev.module,
+            mod_node.parameters,
+            config,
+            mod_fam,
+            is_moe_experts=mod_is_moe,
+            task_archetype=task_archetype,
+            outputs=mod_node.outputs,
+            trace_batch=batch_size,
+            trace_seq=seq_len,
+            act_dtype=act_dtype,
+            is_cross_attention=mod_is_cross,
+            module_path=mod_ev.module_path,
+        )
 
     # 4. Create Output I/O node(s)
     primary_out_names = ("logits", "last_hidden_state", "pooler_output", "prediction_logits")
@@ -1723,7 +1880,10 @@ def lift_trace_to_ir(
                 is_causal = cm.is_causal_attention
             if cn.kind in ("module", "repeat") or not own_handles_ops:
                 flops_tok += cm.flops_per_token
-            if cn.kind in ("module", "repeat") and len(gemms) < 16:
+            if (
+                cn.kind in ("module", "repeat")
+                or (cn.kind == "op" and not cn.is_plumbing and not own_handles_ops)
+            ) and len(gemms) < 16:
                 for g in cm.gemm_shapes[: max(0, 16 - len(gemms))]:
                     # Prefix with child container leaf name if child itself is a compound container
                     # (e.g. `shared_expert.gate_proj` vs `self_attn.q_proj`) for disambiguation!

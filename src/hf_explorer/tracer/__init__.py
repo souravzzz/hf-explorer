@@ -13,9 +13,10 @@ from .source_mapper import SourceMapper
 from .static_fallback import build_static_module_trace
 from .validator import validate_ir
 
-# Distinct prime probe sizes that never collide with H (16/32/64/128), Dh (64/128/256), E (64/128/256)
+# Distinct prime probe sizes that never collide with H (16/32/64/128), Dh (64/128/256), E (64/128/256),
+# and straddle common chunk/compression strides (4, 16, 32, 64) via S1=17 < 64 < S2=71!
 _PROBE1 = (2, 17, 11)
-_PROBE2 = (3, 23, 13)
+_PROBE2 = (3, 71, 13)
 
 
 def _align_dual_probe_shapes(trace1: RawTrace, trace2: RawTrace) -> dict[str, list[int]]:
@@ -100,7 +101,7 @@ def trace_resolved_model(
                 decoder_seq_len=sdec2,
             )
             probe2_mapper = SourceMapper(type(resolved.model))
-            raw_trace2 = run_meta_trace(resolved.model, inputs2, probe2_mapper)
+            raw_trace2 = run_meta_trace(resolved.model, inputs2, probe2_mapper, capture_sources=False)
             probe2_shapes = _align_dual_probe_shapes(raw_trace, raw_trace2)
         except Exception:
             probe2_shapes = None
@@ -124,6 +125,31 @@ def trace_resolved_model(
                 source_mapper,
                 error_reason=f"{type(exc).__name__}: {exc}",
             )
+
+    ref_trace: RawTrace | None = None
+    if trace_mode == "meta_dynamic":
+        if (batch_size, seq_len) == (trace_b, trace_s) and (
+            resolved.task_archetype != "encoder_decoder" or decoder_seq_len == trace_sdec
+        ):
+            ref_trace = raw_trace
+        else:
+            try:
+                inputs_ref = build_meta_inputs(
+                    resolved.model,
+                    resolved.config,
+                    resolved.task_archetype,
+                    batch_size=batch_size,
+                    seq_len=seq_len,
+                    decoder_seq_len=decoder_seq_len,
+                )
+                ref_trace = run_meta_trace(
+                    resolved.model,
+                    inputs_ref,
+                    SourceMapper(type(resolved.model)),
+                    capture_sources=False,
+                )
+            except Exception:
+                ref_trace = None
 
     ir = lift_trace_to_ir(
         trace=raw_trace,
@@ -149,7 +175,13 @@ def trace_resolved_model(
             sdec2 if (probe2_shapes is not None and resolved.task_archetype == "encoder_decoder") else None
         ),
     )
-    ir.validation = validate_ir(ir, resolved.model)
+    ir.validation = validate_ir(
+        ir,
+        resolved.model,
+        ckpt_meta=resolved.checkpoint_meta,
+        ref_trace=ref_trace,
+        raw_trace=raw_trace if trace_mode == "meta_dynamic" else None,
+    )
     return ir
 
 

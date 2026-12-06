@@ -1774,7 +1774,11 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
             <Kbd>C</Kbd>
             <span>code</span>
           </span>
-          <span className="hidden md:inline-flex items-center gap-1 shrink-0">
+          <span className="inline-flex items-center gap-1 shrink-0">
+            <Kbd>[</Kbd>
+            <span>switch</span>
+          </span>
+          <span className="inline-flex items-center gap-1 shrink-0">
             <Kbd>]</Kbd>
             <span>panel</span>
           </span>

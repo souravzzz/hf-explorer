@@ -61,10 +61,13 @@ TaskArchetype = Literal["causal_lm", "encoder", "encoder_decoder", "vision", "vl
 
 TraceMode = Literal["meta_dynamic", "static_fallback"]
 
+TensorRole = Literal["activation", "weight", "control"]
+
 
 class TensorSpec(BaseModel):
     tensor_id: str
     name: str | None = None
+    role: TensorRole = "activation"
     shape: list[int] = Field(default_factory=list)
     sym_shape: list[str | int] = Field(default_factory=list)
     dtype: str = "float32"
@@ -266,6 +269,38 @@ class ModelMeta(BaseModel):
     named_axes: list[NamedAxis] = Field(default_factory=list)
 
 
+class GraphIndex:
+    """Typed O(1) navigation index over a `ModelIR`'s flat `nodes` list."""
+
+    __slots__ = ("_by_id", "_roots")
+
+    def __init__(self, nodes: list[GraphNode]) -> None:
+        self._by_id: dict[str, GraphNode] = {n.id: n for n in nodes}
+        self._roots: list[GraphNode] = [n for n in nodes if n.parent_id is None]
+
+    def __getitem__(self, node_id: str) -> GraphNode:
+        return self._by_id[node_id]
+
+    def __contains__(self, node_id: object) -> bool:
+        return node_id in self._by_id
+
+    def get(self, node_id: str | None) -> GraphNode | None:
+        if node_id is None:
+            return None
+        return self._by_id.get(node_id)
+
+    def parent_of(self, node: GraphNode) -> GraphNode | None:
+        if node.parent_id is None:
+            return None
+        return self._by_id.get(node.parent_id)
+
+    def children_of(self, node: GraphNode) -> list[GraphNode]:
+        return [self._by_id[cid] for cid in node.children if cid in self._by_id]
+
+    def roots(self) -> list[GraphNode]:
+        return list(self._roots)
+
+
 class ModelIR(BaseModel):
     schema_version: str = "2.0"
     model: ModelMeta
@@ -274,6 +309,10 @@ class ModelIR(BaseModel):
     edges: list[GraphEdge] = Field(default_factory=list)
     line_index: dict[str, dict[str, LineAnnotation]] = Field(default_factory=dict)
     validation: ValidationReport = Field(default_factory=ValidationReport)
+
+    def node_index(self) -> GraphIndex:
+        """Build an O(1) typed tree-navigation index over this IR's nodes."""
+        return GraphIndex(self.nodes)
 
 
 class PresetSummary(BaseModel):

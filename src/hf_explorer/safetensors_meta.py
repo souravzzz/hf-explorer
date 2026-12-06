@@ -19,6 +19,7 @@ import json
 import math
 import re
 import struct
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -203,12 +204,89 @@ class CheckpointMetadata:
     summary: CheckpointSummary = field(default_factory=CheckpointSummary)
     tensors: dict[str, TensorMeta] = field(default_factory=dict)
     weight_map: dict[str, str] = field(default_factory=dict)  # param_name -> shard
+    probed_shards: set[str] = field(default_factory=set)
+    converted_primaries: dict[str, list[tuple[TensorMeta, str]]] = field(default_factory=dict)
+    converted_source_to_target: dict[str, str] = field(default_factory=dict)
+
+    def bind_model_conversions(self, model: Any) -> None:
+        """Map raw safetensors keys onto `model.state_dict()` keys via transformers' conversion mappings.
+
+        Supports WeightRenaming (e.g. Ergo `tok_embeddings.weight` -> `model.embed_tokens.weight`),
+        PrefixChange, and fused/stacked WeightConverters (e.g. unfused `mlp.experts.*.gate_proj.weight`
+        + `up_proj.weight` -> `mlp.experts.gate_up_proj`).
+        """
+        if not self.tensors or model is None:
+            return
+        try:
+            from transformers.conversion_mapping import get_model_conversion_mapping
+            from transformers.core_model_loading import (
+                WeightConverter,
+                WeightRenaming,
+                rename_source_key,
+            )
+        except Exception:
+            return
+
+        try:
+            mapping = get_model_conversion_mapping(model)
+            renamings = [x for x in mapping if isinstance(x, WeightRenaming)]
+            converters = [x for x in mapping if isinstance(x, WeightConverter)]
+            meta_sd = model.state_dict()
+            base_prefix = getattr(model, "base_model_prefix", None)
+        except Exception:
+            return
+
+        self.converted_primaries.clear()
+        self.converted_source_to_target.clear()
+
+        def _unpack_name(raw_key: str) -> tuple[str, str]:
+            for suffix, tag in (
+                (".weight_packed", "weight_packed"),
+                (".qweight", "qweight"),
+                (".weight_blocks", "blocks"),
+            ):
+                if raw_key.endswith(suffix):
+                    return raw_key[: -len(suffix)] + ".weight", tag
+            for suffix, tag in (("_blocks", "blocks"), ("_packed", "packed")):
+                if raw_key.endswith(suffix):
+                    return raw_key[: -len(suffix)], tag
+            return raw_key, "direct"
+
+        for orig_key, tmeta in self.tensors.items():
+            unpacked_key, tag = _unpack_name(orig_key)
+            # First try direct match on orig_key (unpacked)
+            renamed = ""
+            try:
+                renamed, _ = rename_source_key(unpacked_key, renamings, converters, base_prefix, meta_sd)
+            except Exception:
+                renamed = ""
+            if renamed and renamed in meta_sd:
+                # Skip if exact direct key already matches without conversion AND no other tensor merges into it
+                self.converted_primaries.setdefault(renamed, []).append((tmeta, tag))
+                self.converted_source_to_target[orig_key] = renamed
 
     def lookup(self, param_name: str) -> TensorMeta | None:
         for cand in _candidate_prefixes(param_name):
             if cand in self.tensors:
                 return self.tensors[cand]
         return None
+
+    def lookup_converted_primaries(self, param_name: str) -> list[tuple[TensorMeta, str]]:
+        for cand in _candidate_prefixes(param_name):
+            if cand in self.converted_primaries:
+                return self.converted_primaries[cand]
+        return []
+
+    def is_shard_probed(self, param_name: str) -> bool:
+        if not self.probed_shards:
+            return bool(self.tensors)
+        shard = self.lookup_shard(param_name)
+        if shard is not None:
+            return shard in self.probed_shards
+        conv = self.lookup_converted_primaries(param_name)
+        if conv:
+            return all(t.shard in self.probed_shards for t, _ in conv)
+        return False
 
     def lookup_packed_primary(self, param_name: str) -> tuple[TensorMeta | None, str]:
         """Look up a parameter's primary storage tensor, handling HF packed names."""
@@ -538,6 +616,94 @@ def resolve_param_storage(
     q_rule = _extract_quant_rule_for_param(param_name, logical_shape, q_cfg)
 
     tmeta, match_tag = ckpt_meta.lookup_packed_primary(param_name)
+    converted_list: list[tuple[TensorMeta, str]] = []
+    if tmeta is None:
+        converted_list = ckpt_meta.lookup_converted_primaries(param_name)
+        if len(converted_list) == 1:
+            tmeta, match_tag = converted_list[0]
+            converted_list = []
+
+    # Case 1b: Fused/stacked multi-tensor checkpoint conversion (e.g. unfused HF MoE experts -> 3D gate_up_proj)
+    if tmeta is None and len(converted_list) > 1:
+        sources = [t for t, _ in converted_list]
+        tags = {tag for _, tag in converted_list}
+        match_tag = "converted_fused" if len(tags) > 1 else f"converted_{next(iter(tags))}"
+        storage_dtypes = sorted({s.dtype for s in sources})
+        storage_dtype = storage_dtypes[0]
+        storage_numel = sum(int(math.prod(s.shape)) if s.shape else 0 for s in sources)
+        s_elem_bytes = storage_dtype_bytes(storage_dtype)
+        primary_bytes = sum(
+            s.byte_size if s.byte_size > 0 else int((math.prod(s.shape) if s.shape else 0) * storage_dtype_bytes(s.dtype))
+            for s in sources
+        )
+        aux_tensors_fused: list[QuantAuxTensor] = []
+        seen_aux: set[str] = set()
+        for s in sources:
+            for a in ckpt_meta.lookup_aux_tensors(s.name, primary_name=s.name):
+                if a.name not in seen_aux:
+                    seen_aux.add(a.name)
+                    aux_tensors_fused.append(a)
+        aux_bytes = sum(a.byte_size for a in aux_tensors_fused)
+        total_bytes = primary_bytes + aux_bytes
+
+        pack_factor = 1
+        if storage_numel > 0 and num_params > storage_numel and num_params % storage_numel == 0:
+            pack_factor = num_params // storage_numel
+        elif q_rule is not None and any(tag != "direct" for tag in tags) and q_rule.pack_factor > 1:
+            pack_factor = q_rule.pack_factor
+
+        bits_per_elem = (s_elem_bytes * 8.0) / float(pack_factor)
+        if q_rule is not None and (pack_factor > 1 or storage_dtype in ("U8", "I32", "U32", "F8_E4M3", "F8_E5M2", "I8")):
+            logical_dtype = q_rule.logical_dtype
+            quant_method = q_rule.quant_method
+            group_size = q_rule.group_size
+        elif pack_factor == 2 and storage_dtype == "U8":
+            has_e8m0_scales = any(a.dtype == "U8" and a.role == "scale" for a in aux_tensors_fused)
+            has_fp8_scales = any(a.dtype in ("F8_E4M3", "F8_E5M2") and a.role == "scale" for a in aux_tensors_fused)
+            logical_dtype = "mxfp4" if has_e8m0_scales else "nvfp4" if has_fp8_scales else "fp4"
+            quant_method = logical_dtype
+            group_size = 32 if has_e8m0_scales else 16 if has_fp8_scales else None
+        elif pack_factor == 8 and storage_dtype in ("I32", "U32"):
+            logical_dtype = "int4"
+            quant_method = "packed_i32_int4"
+            group_size = None
+        else:
+            logical_dtype = STORAGE_TO_LOGICAL_DTYPE.get(storage_dtype, storage_dtype.lower())
+            quant_method = None
+            group_size = None
+
+        storage_shape = list(logical_shape)
+        if pack_factor > 1 and storage_shape and storage_shape[-1] % pack_factor == 0:
+            storage_shape[-1] = storage_shape[-1] // pack_factor
+
+        eff_bits = (total_bytes * 8.0 / num_params) if num_params > 0 else bits_per_elem
+        shards_used = sorted({s.shard for s in sources if s.shard})
+        shard_label = shards_used[0] if len(shards_used) == 1 else (f"{len(shards_used)} shards" if shards_used else None)
+        return ResolvedParamStorage(
+            logical_dtype=logical_dtype,
+            storage_dtype=storage_dtype,
+            storage_shape=storage_shape,
+            pack_factor=pack_factor,
+            bits_per_elem=bits_per_elem,
+            effective_bits_per_elem=round(eff_bits, 4),
+            group_size=group_size,
+            quant_method=quant_method,
+            dtype_source="checkpoint",
+            checkpoint_dtype=storage_dtype,
+            shard=shard_label,
+            byte_size=primary_bytes,
+            aux_bytes=aux_bytes,
+            total_bytes=total_bytes,
+            aux_tensors=aux_tensors_fused,
+            quant_meta={
+                "match_tag": match_tag,
+                "source_tensors": [s.name for s in sources],
+                "source_numel": storage_numel,
+                "source_dtypes": storage_dtypes,
+                **({} if q_rule is None else {"rule": q_rule.to_dict()}),
+            },
+        )
+
     aux_tensors = ckpt_meta.lookup_aux_tensors(param_name, primary_name=tmeta.name if tmeta else None)
     shard = tmeta.shard if tmeta else ckpt_meta.lookup_shard(param_name)
 
@@ -666,15 +832,38 @@ def resolve_param_storage(
             quant_meta={"rule": q_rule.to_dict()},
         )
 
-    # Case 3: Unquantized parameter -> use config_dtype if declared, else meta_dtype
-    if config_dtype:
-        norm_dt = normalize_torch_dtype_str(config_dtype)
-        # Keep norm weights or explicit meta_dtype if config_dtype wasn't set
-        storage_dtype = TORCH_TO_STORAGE_DTYPE.get(norm_dt, "BF16")
+    # Case 3: Unquantized parameter -> preserve authentic meta_dtype (e.g. _keep_in_fp32_modules_strict),
+    # falling back to config_dtype only when meta_dtype wasn't set or matches config_dtype.
+    norm_meta = normalize_torch_dtype_str(meta_dtype) if meta_dtype else ""
+    norm_cfg = normalize_torch_dtype_str(config_dtype) if config_dtype else ""
+    if norm_meta and norm_meta in TORCH_TO_STORAGE_DTYPE:
+        dtype_src: DtypeSource = "config_dtype" if (norm_cfg and norm_meta == norm_cfg) else "meta_default"
+        storage_dtype = TORCH_TO_STORAGE_DTYPE[norm_meta]
         elem_bytes = storage_dtype_bytes(storage_dtype)
         total_bytes = int(num_params * elem_bytes)
         return ResolvedParamStorage(
-            logical_dtype=norm_dt,
+            logical_dtype=norm_meta,
+            storage_dtype=storage_dtype,
+            storage_shape=list(logical_shape),
+            pack_factor=1,
+            bits_per_elem=elem_bytes * 8.0,
+            effective_bits_per_elem=elem_bytes * 8.0,
+            group_size=None,
+            quant_method=None,
+            dtype_source=dtype_src,
+            checkpoint_dtype=None,
+            shard=shard,
+            byte_size=total_bytes,
+            aux_bytes=0,
+            total_bytes=total_bytes,
+        )
+
+    if norm_cfg:
+        storage_dtype = TORCH_TO_STORAGE_DTYPE.get(norm_cfg, "BF16")
+        elem_bytes = storage_dtype_bytes(storage_dtype)
+        total_bytes = int(num_params * elem_bytes)
+        return ResolvedParamStorage(
+            logical_dtype=norm_cfg,
             storage_dtype=storage_dtype,
             storage_shape=list(logical_shape),
             pack_factor=1,
@@ -690,12 +879,11 @@ def resolve_param_storage(
             total_bytes=total_bytes,
         )
 
-    norm_meta = normalize_torch_dtype_str(meta_dtype)
     storage_dtype = TORCH_TO_STORAGE_DTYPE.get(norm_meta, "F32")
     elem_bytes = storage_dtype_bytes(storage_dtype)
     total_bytes = int(num_params * elem_bytes)
     return ResolvedParamStorage(
-        logical_dtype=norm_meta,
+        logical_dtype=norm_meta or "float32",
         storage_dtype=storage_dtype,
         storage_shape=list(logical_shape),
         pack_factor=1,
@@ -818,12 +1006,15 @@ def load_local_checkpoint_metadata(
                 sp = local_dir / shard
                 if sp.exists():
                     meta.tensors.update(read_local_safetensors_header(sp))
+                    meta.probed_shards.add(shard)
         except Exception:
             pass
     elif single_file.exists():
         try:
             meta.tensors = read_local_safetensors_header(single_file)
             meta.weight_map = {k: single_file.name for k in meta.tensors}
+            if meta.tensors:
+                meta.probed_shards.add(single_file.name)
         except Exception:
             pass
     else:
@@ -831,6 +1022,8 @@ def load_local_checkpoint_metadata(
             try:
                 parsed = read_local_safetensors_header(sp)
                 meta.tensors.update(parsed)
+                if parsed:
+                    meta.probed_shards.add(sp.name)
                 for k in parsed:
                     meta.weight_map[k] = sp.name
             except Exception:
@@ -846,7 +1039,7 @@ def load_hub_checkpoint_metadata(
     repo_id: str,
     revision: str = "main",
     quantization: dict[str, Any] | None = None,
-    max_shards_to_probe: int = 8,
+    max_shards_to_probe: int | None = None,
     use_cache: bool = True,
 ) -> CheckpointMetadata:
     """Fetch safetensors index + JSON headers from HF Hub via HTTP Range requests."""
@@ -859,8 +1052,12 @@ def load_hub_checkpoint_metadata(
             meta.weight_map = cached.get("weight_map", {})
             for name, d in cached.get("tensors", {}).items():
                 meta.tensors[name] = TensorMeta(**d)
+            meta.probed_shards = set(cached.get("probed_shards", [])) or {t.shard for t in meta.tensors.values() if t.shard}
             meta.summary = CheckpointSummary(**cached["summary"])
-            return meta
+            # If caller wants full coverage and cache only had a partial subset, re-probe missing shards
+            unique_shards = set(meta.weight_map.values())
+            if max_shards_to_probe is not None or not unique_shards or unique_shards.issubset(meta.probed_shards):
+                return meta
         except Exception:
             pass
 
@@ -877,18 +1074,31 @@ def load_hub_checkpoint_metadata(
                 meta.weight_map = dict(idx.get("weight_map", {}))
                 total_size_hint = int(idx.get("metadata", {}).get("total_size", 0) or 0)
                 unique_shards = sorted(set(meta.weight_map.values()))
-                # Probe representative shards covering layers 0..3, middle, and final (lm_head)
-                shards_to_probe = list(unique_shards[:max_shards_to_probe])
-                if len(unique_shards) > max_shards_to_probe:
+                if max_shards_to_probe is None or len(unique_shards) <= max_shards_to_probe:
+                    shards_to_probe = unique_shards
+                else:
+                    shards_to_probe = list(unique_shards[:max_shards_to_probe])
                     mid = unique_shards[len(unique_shards) // 2]
                     if mid not in shards_to_probe:
                         shards_to_probe.append(mid)
-                if unique_shards and unique_shards[-1] not in shards_to_probe:
-                    shards_to_probe.append(unique_shards[-1])
-                for shard in shards_to_probe:
-                    meta.tensors.update(
-                        read_remote_safetensors_header(repo_id, shard, revision=revision, client=client)
-                    )
+                    if unique_shards and unique_shards[-1] not in shards_to_probe:
+                        shards_to_probe.append(unique_shards[-1])
+
+                if len(shards_to_probe) <= 2:
+                    for shard in shards_to_probe:
+                        parsed = read_remote_safetensors_header(repo_id, shard, revision=revision, client=client)
+                        if parsed:
+                            meta.tensors.update(parsed)
+                            meta.probed_shards.add(shard)
+                else:
+                    def _fetch_shard(sh: str) -> tuple[str, dict[str, TensorMeta]]:
+                        return sh, read_remote_safetensors_header(repo_id, sh, revision=revision)
+
+                    with ThreadPoolExecutor(max_workers=min(8, len(shards_to_probe))) as pool:
+                        for sh, parsed in pool.map(_fetch_shard, shards_to_probe):
+                            if parsed:
+                                meta.tensors.update(parsed)
+                                meta.probed_shards.add(sh)
             else:
                 parsed = read_remote_safetensors_header(
                     repo_id, "model.safetensors", revision=revision, client=client
@@ -896,6 +1106,7 @@ def load_hub_checkpoint_metadata(
                 if parsed:
                     meta.tensors = parsed
                     meta.weight_map = {k: "model.safetensors" for k in parsed}
+                    meta.probed_shards.add("model.safetensors")
     except Exception:
         pass
 
@@ -911,6 +1122,7 @@ def load_hub_checkpoint_metadata(
                     {
                         "summary": meta.summary.model_dump(),
                         "weight_map": meta.weight_map,
+                        "probed_shards": sorted(meta.probed_shards),
                         "tensors": {
                             k: {
                                 "name": v.name,

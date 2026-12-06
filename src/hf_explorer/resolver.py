@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, NotRequired, TypedDict
+from typing import Any, NotRequired, Protocol, TypedDict, runtime_checkable
 
 import torch
 import transformers
@@ -40,6 +40,29 @@ class PresetSpec(TypedDict):
     config_class: str
     model_class: str
     config_kwargs: dict[str, Any]
+    quantization_config: NotRequired[dict[str, Any]]
+
+
+@runtime_checkable
+class _HasDtypePlan(Protocol):
+    def _get_dtype_plan(self, dtype: torch.dtype) -> dict[str, torch.dtype]: ...
+
+
+@runtime_checkable
+class _HasToDict(Protocol):
+    def to_dict(self) -> dict[str, Any]: ...
+
+
+def _extract_quantization_config(config: Any) -> dict[str, Any] | None:
+    """Extract normalized checkpoint quantization metadata dict from a loaded HF config."""
+    raw = getattr(config, "quantization_config", None)
+    if isinstance(raw, dict):
+        return dict(raw)
+    if isinstance(raw, _HasToDict):
+        d = raw.to_dict()
+        if isinstance(d, dict):
+            return dict(d)
+    return None
 
 
 @dataclass
@@ -133,12 +156,12 @@ PRESETS: dict[str, PresetSpec] = {
             "num_experts_per_tok": 8,
             "tie_word_embeddings": False,
             "dtype": "bfloat16",
-            "quantization_config": {
-                "quant_method": "fp8",
-                "fmt": "e4m3",
-                "weight_block_size": [128, 128],
-                "modules_to_not_convert": ["embed_tokens", "lm_head", "gate"],
-            },
+        },
+        "quantization_config": {
+            "quant_method": "fp8",
+            "fmt": "e4m3",
+            "weight_block_size": [128, 128],
+            "modules_to_not_convert": ["embed_tokens", "lm_head", "gate"],
         },
     },
     "modernbert-base": {
@@ -327,13 +350,129 @@ def extract_config_dtype(config: Any) -> tuple[torch.dtype | None, str | None]:
     return mapping.get(s, (None, None))
 
 
-def _apply_config_dtype(model: torch.nn.Module, config: Any) -> None:
-    tdtype, _ = extract_config_dtype(config)
-    if tdtype is not None and tdtype in (torch.bfloat16, torch.float16, torch.float32):
+_STORAGE_TO_TORCH_FLOAT_DTYPE: dict[str, torch.dtype] = {
+    "F64": torch.float64,
+    "F32": torch.float32,
+    "F16": torch.float16,
+    "BF16": torch.bfloat16,
+}
+
+
+def _build_dtype_plan(model: torch.nn.Module, target_dtype: torch.dtype | None) -> dict[str, torch.dtype]:
+    """Return transformers-authentic per-module/param dtype overrides (e.g. `_keep_in_fp32_modules_strict`)."""
+    if target_dtype is None:
+        return {}
+    if isinstance(model, _HasDtypePlan):
         try:
-            model.to(dtype=tdtype)
+            plan = model._get_dtype_plan(target_dtype)
+            if isinstance(plan, dict):
+                return dict(plan)
         except Exception:
             pass
+    plan: dict[str, torch.dtype] = {}
+    keep_fp32 = getattr(model, "_keep_in_fp32_modules", None) or []
+    keep_strict = getattr(model, "_keep_in_fp32_modules_strict", None) or []
+    if target_dtype == torch.float16:
+        for pat in keep_fp32:
+            plan[str(pat)] = torch.float32
+    if target_dtype in (torch.float16, torch.bfloat16):
+        for pat in keep_strict:
+            plan[str(pat)] = torch.float32
+    return plan
+
+
+def _match_dtype_plan(full_name: str, dtype_plan: dict[str, torch.dtype], matcher: Any = None) -> torch.dtype | None:
+    if not dtype_plan:
+        return None
+    if matcher is not None:
+        alt, by_group = matcher
+        m = alt.search(full_name)
+        if m is not None and m.lastgroup in by_group:
+            return dtype_plan.get(by_group[m.lastgroup])
+        return None
+    parts = full_name.split(".")
+    for pat, dt in dtype_plan.items():
+        if pat == full_name or pat in parts or full_name.endswith(f".{pat}") or pat in full_name:
+            return dt
+    return None
+
+
+def _apply_config_dtype(
+    model: torch.nn.Module,
+    config: Any,
+    ckpt_meta: CheckpointMetadata | None = None,
+) -> None:
+    """Apply authentic per-tensor dtypes on meta device matching `transformers.from_pretrained`.
+
+    Preserves `_keep_in_fp32_modules` / `_keep_in_fp32_modules_strict`, never casts non-persistent
+    buffers (e.g. RoPE `inv_freq`), and applies exact checkpoint floating dtypes when safetensors
+    headers are available.
+    """
+    if ckpt_meta is not None and ckpt_meta.tensors:
+        ckpt_meta.bind_model_conversions(model)
+
+    tdtype, _ = extract_config_dtype(config)
+    dtype_plan = _build_dtype_plan(model, tdtype)
+
+    matcher: Any = None
+    if dtype_plan:
+        try:
+            from transformers.core_model_loading import build_glob_alternation
+
+            alt, by_group, _ = build_glob_alternation(list(dtype_plan.keys()))
+            matcher = (alt, by_group)
+        except Exception:
+            matcher = None
+
+    def _ckpt_float_dtype(full_name: str) -> torch.dtype | None:
+        if ckpt_meta is None or not ckpt_meta.tensors:
+            return None
+        tmeta, tag = ckpt_meta.lookup_packed_primary(full_name)
+        if tmeta is not None and tag == "direct":
+            return _STORAGE_TO_TORCH_FLOAT_DTYPE.get(tmeta.dtype)
+        conv = ckpt_meta.lookup_converted_primaries(full_name)
+        if conv and all(tag == "direct" for _, tag in conv):
+            dtypes = {t.dtype for t, _ in conv}
+            if len(dtypes) == 1:
+                return _STORAGE_TO_TORCH_FLOAT_DTYPE.get(next(iter(dtypes)))
+        return None
+
+    casted_ids: set[int] = set()
+    for mod_name, mod in model.named_modules():
+        non_persistent = getattr(mod, "_non_persistent_buffers_set", set())
+        for pname, p in mod.named_parameters(recurse=False):
+            if id(p) in casted_ids or not p.is_floating_point():
+                continue
+            full_name = f"{mod_name}.{pname}" if mod_name else pname
+            chosen = _ckpt_float_dtype(full_name)
+            if chosen is None:
+                chosen = _match_dtype_plan(full_name, dtype_plan, matcher)
+            if chosen is None:
+                chosen = tdtype
+            if chosen is not None and chosen != p.dtype:
+                try:
+                    p.data = p.data.to(dtype=chosen)
+                except Exception:
+                    pass
+            casted_ids.add(id(p))
+
+        for bname, b in mod.named_buffers(recurse=False):
+            if b is None or id(b) in casted_ids or not b.is_floating_point():
+                continue
+            if bname in non_persistent:
+                continue
+            full_name = f"{mod_name}.{bname}" if mod_name else bname
+            chosen = _ckpt_float_dtype(full_name)
+            if chosen is None:
+                chosen = _match_dtype_plan(full_name, dtype_plan, matcher)
+            if chosen is None:
+                chosen = tdtype
+            if chosen is not None and chosen != b.dtype:
+                try:
+                    b.data = b.data.to(dtype=chosen)
+                except Exception:
+                    pass
+            casted_ids.add(id(b))
 
 
 def _instantiate_meta_model_from_config(config: Any, preferred_arch: str | None = None) -> torch.nn.Module:
@@ -409,12 +548,10 @@ def resolve_model(
             model = model_cls(cfg)
         _apply_config_dtype(model, cfg)
         model.eval()
-        quant_cfg = getattr(cfg, "quantization_config", None)
-        if hasattr(quant_cfg, "to_dict"):
-            quant_cfg = quant_cfg.to_dict()
+        quant_cfg = spec.get("quantization_config") or _extract_quantization_config(cfg)
         ckpt_meta = CheckpointMetadata()
-        if isinstance(quant_cfg, dict):
-            ckpt_meta.summary.quantization = quant_cfg
+        if quant_cfg is not None:
+            ckpt_meta.summary.quantization = dict(quant_cfg)
         return ResolvedModel(
             model_id=target,
             display_name=spec["display_name"],
@@ -432,16 +569,14 @@ def resolve_model(
         local_dir = local_path.parent if local_path.is_file() else local_path
         cfg = AutoConfig.from_pretrained(str(local_dir), trust_remote_code=True)
         model = _instantiate_meta_model_from_config(cfg)
-        _apply_config_dtype(model, cfg)
-        model.eval()
-        quant_cfg = getattr(cfg, "quantization_config", None)
-        if hasattr(quant_cfg, "to_dict"):
-            quant_cfg = quant_cfg.to_dict()
+        quant_cfg = _extract_quantization_config(cfg)
         ckpt_meta = (
             load_local_checkpoint_metadata(local_dir, quantization=quant_cfg)
             if fetch_safetensors_meta
             else CheckpointMetadata()
         )
+        _apply_config_dtype(model, cfg, ckpt_meta=ckpt_meta)
+        model.eval()
         return ResolvedModel(
             model_id=str(local_dir),
             display_name=local_dir.name,
@@ -456,16 +591,14 @@ def resolve_model(
     # 3. Hugging Face Hub repo_id (config.json + auto trust_remote_code + safetensors headers only!)
     cfg = AutoConfig.from_pretrained(target, revision=revision, trust_remote_code=True)
     model = _instantiate_meta_model_from_config(cfg)
-    _apply_config_dtype(model, cfg)
-    model.eval()
-    quant_cfg = getattr(cfg, "quantization_config", None)
-    if hasattr(quant_cfg, "to_dict"):
-        quant_cfg = quant_cfg.to_dict()
+    quant_cfg = _extract_quantization_config(cfg)
     ckpt_meta = (
         load_hub_checkpoint_metadata(target, revision=revision, quantization=quant_cfg)
         if fetch_safetensors_meta
         else CheckpointMetadata()
     )
+    _apply_config_dtype(model, cfg, ckpt_meta=ckpt_meta)
+    model.eval()
     return ResolvedModel(
         model_id=target,
         display_name=target.split("/")[-1],

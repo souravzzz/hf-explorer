@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from dataclasses import dataclass
 from typing import Any
 
 import torch
@@ -18,6 +19,46 @@ from ..schema import GemmSpec, NamedAxis, NodeMetrics, ParameterInfo, TensorSpec
 
 def _dtype_bytes(dtype_str: str) -> float:
     return storage_dtype_bytes(dtype_str)
+
+
+@dataclass(frozen=True)
+class MoERoutingSpec:
+    """Validated Mixture-of-Experts routing cardinality (`num_experts > 0`, `top_k > 0`)."""
+
+    num_experts: int
+    top_k: int
+
+    @property
+    def active_fraction(self) -> float:
+        return float(self.top_k) / float(self.num_experts)
+
+
+def _positive_int(val: Any) -> int | None:
+    if isinstance(val, bool) or val is None:
+        return None
+    if isinstance(val, int) and val > 0:
+        return val
+    try:
+        iv = int(val)
+        return iv if iv > 0 else None
+    except (TypeError, ValueError):
+        return None
+
+
+def extract_moe_routing(config: Any) -> MoERoutingSpec | None:
+    """Extract validated `(num_experts, top_k)` routing spec from a HF config, if MoE."""
+    text_cfg = getattr(config, "text_config", None) or config
+    raw_experts = (
+        getattr(text_cfg, "num_experts", None)
+        or getattr(text_cfg, "num_local_experts", None)
+        or getattr(text_cfg, "n_routed_experts", None)
+    )
+    raw_top_k = getattr(text_cfg, "num_experts_per_tok", None)
+    n_experts = _positive_int(raw_experts)
+    top_k = _positive_int(raw_top_k)
+    if n_experts is None or top_k is None:
+        return None
+    return MoERoutingSpec(num_experts=n_experts, top_k=top_k)
 
 
 def extract_named_axes(config: Any, batch_size: int, seq_len: int) -> list[NamedAxis]:
@@ -93,6 +134,7 @@ def solve_symbolic_shape_dual(
         or getattr(text_cfg, "num_local_experts", None)
         or getattr(text_cfg, "n_routed_experts", None)
     )
+    moe_inter = getattr(text_cfg, "moe_intermediate_size", None)
 
     def label_constant(dim: int, idx: int, rank: int) -> str | int:
         if vocab and dim == vocab:
@@ -103,10 +145,22 @@ def solve_symbolic_shape_dual(
         if (
             n_experts
             and dim == n_experts
-            and idx == rank - 1
-            and (context_family == "moe" or (dim != head_dim and dim != hidden))
+            and (
+                (context_family == "moe" and (idx == 0 or idx == rank - 1))
+                or (idx == rank - 1 and dim != head_dim and dim != hidden)
+            )
         ):
             return f"E({dim})"
+        if (
+            context_family == "moe"
+            and moe_inter
+            and idx == rank - 1
+            and dim not in (hidden, head_dim, n_experts)
+        ):
+            if dim == moe_inter:
+                return f"Fe({dim})"
+            if dim == 2 * int(moe_inter):
+                return f"2*Fe({dim})"
         if head_dim and dim == head_dim and rank >= 4 and idx == rank - 1:
             return f"Dh({dim})"
         if heads and dim == heads and rank >= 4 and idx in (1, 2):
@@ -154,9 +208,9 @@ def solve_symbolic_shape_dual(
                 offset = d1 - s1
                 out.append(f"S+{offset}" if offset > 0 else f"S{offset}")
             else:
-                # Check common chunk-padded sequence lengths (e.g. DeltaNet chunk=64)
+                # Check common chunk/compression strides (e.g. QSA compress_ratio=4, DeltaNet chunk=64)
                 matched_chunk = False
-                for chunk in (32, 64, 128, 256):
+                for chunk in (2, 4, 8, 16, 32, 64, 128, 256):
                     if d1 == math.ceil(s1 / chunk) * chunk and d2 == math.ceil(s2 / chunk) * chunk:
                         out.append(f"pad(S,{chunk})")
                         matched_chunk = True
@@ -228,6 +282,11 @@ def eval_concrete_shape(
                 out.append(seq_len + int(s[2:]))
             except ValueError:
                 out.append(fb)
+        elif s.startswith("S-"):
+            try:
+                out.append(max(0, seq_len - int(s[2:])))
+            except ValueError:
+                out.append(fb)
         elif s.startswith("pad(S,") and s.endswith(")"):
             try:
                 c = int(s[6:-1])
@@ -287,6 +346,7 @@ def collect_direct_parameters(
     ckpt_meta: CheckpointMetadata,
     config_dtype: str | None = None,
     quant_cfg: dict[str, Any] | None = None,
+    tied_aliases: dict[int, list[str]] | None = None,
 ) -> list[ParameterInfo]:
     params: list[ParameterInfo] = []
     for pname, p in mod.named_parameters(recurse=False):
@@ -297,8 +357,22 @@ def collect_direct_parameters(
         canon = tied_canonical.get(id(p))
         tied_to = canon if (canon and canon != full_name) else None
 
-        # For tied weights, resolve storage against the canonical checkpoint tensor name too
-        lookup_name = tied_to if (tied_to and ckpt_meta.lookup_packed_primary(full_name)[0] is None) else full_name
+        # For tied weights (including uninvoked aliases like T5 `shared.weight`), resolve storage
+        # against whichever tied name exists in the checkpoint headers.
+        lookup_name = full_name
+        if ckpt_meta.lookup_packed_primary(full_name)[0] is None and not ckpt_meta.lookup_converted_primaries(full_name):
+            candidates: list[str] = []
+            if tied_to:
+                candidates.append(tied_to)
+            if tied_aliases and id(p) in tied_aliases:
+                candidates.extend(tied_aliases[id(p)])
+            for alt in candidates:
+                if alt != full_name and (
+                    ckpt_meta.lookup_packed_primary(alt)[0] is not None
+                    or ckpt_meta.lookup_converted_primaries(alt)
+                ):
+                    lookup_name = alt
+                    break
         resolved = resolve_param_storage(
             param_name=lookup_name,
             logical_shape=logical_shape,
@@ -393,12 +467,7 @@ def estimate_leaf_metrics(
     exec_bytes = sum(p.total_bytes for p in params)
 
     text_cfg = getattr(config, "text_config", None) or config
-    n_experts = (
-        getattr(text_cfg, "num_experts", None)
-        or getattr(text_cfg, "num_local_experts", None)
-        or getattr(text_cfg, "n_routed_experts", None)
-    )
-    top_k = getattr(text_cfg, "num_experts_per_tok", None)
+    moe = extract_moe_routing(config)
     act_bytes_per_elem = _dtype_bytes(act_dtype)
 
     active_params = total_params
@@ -454,31 +523,29 @@ def estimate_leaf_metrics(
         k_sz = int(mod.kernel_size[0]) if isinstance(mod.kernel_size, tuple) else int(mod.kernel_size)
         groups = max(1, int(mod.groups))
         flops_per_token = float(2 * (in_c // groups) * out_c * k_sz)
-    elif is_moe_experts and n_experts and top_k and int(n_experts) > 0:
-        n_exp_i = int(n_experts)
-        top_k_i = int(top_k)
-        frac = float(top_k_i) / float(n_exp_i)
+    elif is_moe_experts and moe is not None:
+        frac = moe.active_fraction
         active_params = round(total_params * frac)
         active_weight_bytes = round(exec_bytes * frac)
         moe_total_expert_bytes = exec_bytes
-        moe_num_experts = n_exp_i
-        moe_top_k = top_k_i
+        moe_num_experts = moe.num_experts
+        moe_top_k = moe.top_k
         # Exact FLOPs & GEMM shapes from 3D expert weight tensors (e.g. [E, 2*Fe, D] and [E, D, Fe])
         gemm_flops = 0.0
         for p in params:
-            if len(p.shape) == 3 and p.shape[0] == n_exp_i:
+            if len(p.shape) == 3 and p.shape[0] == moe.num_experts:
                 out_dim, in_dim = p.shape[1], p.shape[2]
-                gemm_flops += float(2 * top_k_i * out_dim * in_dim)
+                gemm_flops += float(2 * moe.top_k * out_dim * in_dim)
                 pname = p.name.split(".")[-1]
                 gemm_shapes.append(
                     GemmSpec(
                         name=f"{leaf_name}.{pname}" if leaf_name else pname,
                         op="grouped_mm",
-                        m_expr=f"B*S*{top_k_i}",
+                        m_expr=f"B*S*{moe.top_k}",
                         k=in_dim,
                         n=out_dim,
-                        groups=n_exp_i,
-                        active_groups=top_k_i,
+                        groups=moe.num_experts,
+                        active_groups=moe.top_k,
                         dtype=p.logical_dtype,
                     )
                 )
@@ -663,4 +730,77 @@ def estimate_op_metrics(
         activation_elems_per_token=act_elems,
         activation_bytes_per_token=act_bytes,
         gemm_shapes=gemm_shapes,
+    )
+
+
+def apply_op_parameters_metrics(
+    metrics: NodeMetrics,
+    op_name: str,
+    params: list[ParameterInfo],
+    config: Any,
+    is_moe_experts: bool = False,
+    parent_leaf: str | None = None,
+) -> NodeMetrics:
+    """Populate parameter/weight/MoE/GEMM metrics on a primitive compute op from its owned ParameterInfos."""
+    if not params:
+        return metrics
+
+    moe = extract_moe_routing(config)
+    op_low = (op_name or "").lower()
+
+    total_params = 0
+    active_params = 0
+    weight_bytes = 0
+    active_weight_bytes = 0
+    moe_total_expert_bytes = 0
+    moe_num_experts = 0
+    moe_top_k = 0
+    flops_per_token = metrics.flops_per_token
+
+    for p in params:
+        if (
+            moe is not None
+            and len(p.shape) == 3
+            and p.shape[0] == moe.num_experts
+            and (is_moe_experts or op_low in ("grouped_mm", "_grouped_mm"))
+        ):
+            frac = moe.active_fraction
+            if p.tied_to is None:
+                total_params += p.num_params
+                active_params += round(p.num_params * frac)
+                weight_bytes += p.total_bytes
+            active_weight_bytes += round(p.total_bytes * frac)
+            moe_total_expert_bytes += p.total_bytes
+            moe_num_experts = moe.num_experts
+            moe_top_k = moe.top_k
+        else:
+            if p.tied_to is None:
+                total_params += p.num_params
+                active_params += p.num_params
+                weight_bytes += p.total_bytes
+            active_weight_bytes += p.total_bytes
+            if op_low == "conv1d" and flops_per_token == 0 and len(p.shape) == 3:
+                flops_per_token += float(2 * p.shape[0] * p.shape[1] * p.shape[2])
+
+    # Update GEMM specs with authentic parameter name & logical quantized dtype
+    primary_p = max(params, key=lambda x: x.num_params)
+    p_leaf = primary_p.name.split(".")[-1]
+    gemm_name = parent_leaf if (p_leaf == "weight" and parent_leaf) else p_leaf
+    updated_gemms = [
+        g.model_copy(update={"name": g.name or gemm_name, "dtype": primary_p.logical_dtype})
+        for g in metrics.gemm_shapes
+    ]
+
+    return metrics.model_copy(
+        update={
+            "total_params": total_params,
+            "active_params": active_params,
+            "flops_per_token": flops_per_token,
+            "weight_bytes": weight_bytes,
+            "active_weight_bytes": active_weight_bytes,
+            "moe_total_expert_bytes": moe_total_expert_bytes,
+            "moe_num_experts": moe_num_experts,
+            "moe_top_k": moe_top_k,
+            "gemm_shapes": updated_gemms,
+        }
     )
