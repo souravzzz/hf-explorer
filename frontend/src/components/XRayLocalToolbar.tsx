@@ -2,12 +2,13 @@ import React from 'react';
 import {
   Activity,
   ArrowLeft,
+  ArrowUpRight,
   PanelRight,
   SlidersHorizontal,
   Sparkles,
 } from 'lucide-react';
 import type { OverlayMode, WhatIfState } from '../types/ir';
-import type { EvalResult, PerfDeploymentState } from '../types/perf';
+import type { EvalResult, OpCost, PerfDeploymentState } from '../types/perf';
 import { boundColor, formatParallelShort } from '../lib/perfApi';
 import {
   BATCH_PRESETS,
@@ -27,7 +28,9 @@ interface XRayLocalToolbarProps {
   deployment: PerfDeploymentState;
   perfEval: EvalResult | null;
   drillFromOpLabel: string | null;
+  matchedExecOp: OpCost | null;
   onBackToProfiler: () => void;
+  onInspectMatchedOpInProfiler: (op: OpCost) => void;
 }
 
 const OVERLAY_OPTIONS: { id: OverlayMode; label: string }[] = [
@@ -52,7 +55,9 @@ export const XRayLocalToolbar: React.FC<XRayLocalToolbarProps> = ({
   deployment,
   perfEval,
   drillFromOpLabel,
+  matchedExecOp,
   onBackToProfiler,
+  onInspectMatchedOpInProfiler,
 }) => {
   const step = perfEval?.step ?? null;
   const refusal = perfEval?.refusal ?? null;
@@ -66,7 +71,19 @@ export const XRayLocalToolbar: React.FC<XRayLocalToolbarProps> = ({
     >
       {/* Left: Drill-down Breadcrumb + B / S|KV Controls */}
       <div className="flex items-center gap-2 shrink-0">
-        {drillFromOpLabel ? (
+        {matchedExecOp ? (
+          <button
+            type="button"
+            data-testid="xray-profile-selected-op"
+            onClick={() => onInspectMatchedOpInProfiler(matchedExecOp)}
+            className="h-6 px-2 rounded border border-[var(--accent-blue)]/40 bg-[var(--accent-blue-soft)] text-[var(--accent-blue)] text-[11px] font-medium inline-flex items-center gap-1 hover:opacity-90"
+            title={`Jump to "${matchedExecOp.display_label}" in Perf & Roofline Profiler`}
+          >
+            <Activity className="w-3 h-3 shrink-0" />
+            <span className="truncate max-w-[190px]">Profile {matchedExecOp.display_label}</span>
+            <ArrowUpRight className="w-3 h-3 shrink-0" />
+          </button>
+        ) : drillFromOpLabel ? (
           <button
             type="button"
             data-testid="xray-back-to-profiler"

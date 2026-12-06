@@ -4,6 +4,7 @@ import {
   ArrowLeft,
   Check,
   ChevronDown,
+  ChevronRight,
   Code2,
   Cpu,
   Crosshair,
@@ -18,6 +19,7 @@ import {
   Plus,
   RefreshCw,
   RotateCcw,
+  Search,
   Terminal,
   X,
 } from 'lucide-react';
@@ -26,13 +28,13 @@ import type {
   EvalResult,
   HardwareSpec,
   OpCost,
-  ParallelConfig,
   PerfDeploymentState,
   SweepPoint,
 } from '../types/perf';
 import {
   boundColor,
   buildPerfCliCommand,
+  isSyntheticCollective,
   pinCompositeKey,
 } from '../lib/perfApi';
 import { formatBytes, formatFlops } from '../lib/metricsEval';
@@ -125,7 +127,9 @@ export const PerfProfilerView: React.FC<PerfProfilerViewProps> = ({
   onRetry,
 }) => {
   const [boundFilter, setBoundFilter] = useState<'all' | 'compute' | 'memory' | 'comm' | 'launch'>('all');
+  const [opQuery, setOpQuery] = useState<string>('');
   const [sortBy, setSortBy] = useState<'time' | 'flops' | 'hbm' | 'comm'>('time');
+  const [nonFlopExpanded, setNonFlopExpanded] = useState<boolean>(false);
   const [hoveredRow, setHoveredRow] = useState<FlatOpRow | null>(null);
   const [clusterPopover, setClusterPopover] = useState<ClusterPopoverState | null>(null);
   const [copiedCli, setCopiedCli] = useState(false);
@@ -134,6 +138,42 @@ export const PerfProfilerView: React.FC<PerfProfilerViewProps> = ({
   const pinsBtnRef = useRef<HTMLButtonElement | null>(null);
   const pinsPopRef = useRef<HTMLDivElement | null>(null);
   const clusterRef = useRef<HTMLDivElement | null>(null);
+  const opSearchRef = useRef<HTMLInputElement | null>(null);
+  const tableBodyRef = useRef<HTMLTableSectionElement | null>(null);
+
+  // `/` shortcut focuses operator search on Tab 2
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable ||
+          target.closest('.cm-editor'))
+      ) {
+        return;
+      }
+      if (e.key === '/') {
+        e.preventDefault();
+        opSearchRef.current?.focus();
+        opSearchRef.current?.select();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
+
+  // Scroll newly selected op row into view in the Operator Bottlenecks table
+  useEffect(() => {
+    if (!selectedExecOpId || !tableBodyRef.current) return;
+    const rowEl = tableBodyRef.current.querySelector<HTMLElement>(
+      `[data-op-id="${CSS.escape(selectedExecOpId)}"]`
+    );
+    rowEl?.scrollIntoView({ block: 'nearest' });
+  }, [selectedExecOpId]);
 
   // Dismiss cluster popover on evalResult change or Escape/outside click
   useEffect(() => {
@@ -214,15 +254,33 @@ export const PerfProfilerView: React.FC<PerfProfilerViewProps> = ({
     return rows;
   }, [evalResult]);
 
+  const trimmedOpQuery = opQuery.trim().toLowerCase();
+
+  const matchesOpQuery = useMemo(() => {
+    if (!trimmedOpQuery) return () => true;
+    return (r: FlatOpRow) => {
+      const hay = `${r.op.display_label} ${r.op.role} ${r.op.exec_op_id} ${r.stageLabel} ${r.op.per_rank_shape}`.toLowerCase();
+      return hay.includes(trimmedOpQuery);
+    };
+  }, [trimmedOpQuery]);
+
   const filteredRows = useMemo(() => {
-    const base = boundFilter === 'all' ? flatRows : flatRows.filter((r) => r.op.bound_by === boundFilter);
+    const base = flatRows.filter(
+      (r) => (boundFilter === 'all' || r.op.bound_by === boundFilter) && matchesOpQuery(r)
+    );
     return [...base].sort((a, b) => {
       if (sortBy === 'flops') return b.totalFlops - a.totalFlops;
       if (sortBy === 'hbm') return b.totalHbmBytes - a.totalHbmBytes;
       if (sortBy === 'comm') return b.totalCommBytes - a.totalCommBytes;
       return b.totalTimeMs - a.totalTimeMs;
     });
-  }, [flatRows, boundFilter, sortBy]);
+  }, [flatRows, boundFilter, matchesOpQuery, sortBy]);
+
+  // Top-5 bottleneck contributors across the full step (for Step Breakdown card)
+  const topContributors = useMemo(
+    () => [...flatRows].sort((a, b) => b.totalTimeMs - a.totalTimeMs).slice(0, 5),
+    [flatRows]
+  );
 
   // Split ops into FLOP Roofline scatter ops vs Non-FLOP Collective / Launch strip ops
   const roofOps = useMemo(
@@ -240,10 +298,11 @@ export const PerfProfilerView: React.FC<PerfProfilerViewProps> = ({
         .filter(
           (r) =>
             r.totalTimeMs > 0 &&
-            (r.op.flops <= 0 || r.op.arithmetic_intensity <= 0 || r.op.attained_tflops <= 0)
+            (r.op.flops <= 0 || r.op.arithmetic_intensity <= 0 || r.op.attained_tflops <= 0) &&
+            matchesOpQuery(r)
         )
         .sort((a, b) => b.pctStep - a.pctStep),
-    [flatRows]
+    [flatRows, matchesOpQuery]
   );
 
   const hbmBwTbs = (hardwareSpec?.hbm_bw_gbps ?? 8000) / 1000;
@@ -284,10 +343,11 @@ export const PerfProfilerView: React.FC<PerfProfilerViewProps> = ({
     onViewportChange: () => setClusterPopover(null),
   });
 
-  // Top-4 bottleneck op auto-labels (collision-checked)
+  // Top-4 bottleneck (or search-matched) op auto-labels (collision-checked)
   const topOpLabels = useMemo(() => {
     const placed: { id: string; x: number; y: number; text: string; color: string }[] = [];
-    for (const row of roofOps.slice(0, 8)) {
+    const candidates = trimmedOpQuery ? roofOps.filter(matchesOpQuery) : roofOps.slice(0, 8);
+    for (const row of candidates) {
       if (placed.length >= 4) break;
       const cx = viewport.toSvgX(row.op.arithmetic_intensity);
       const cy = viewport.toSvgY(row.op.attained_tflops);
@@ -317,7 +377,7 @@ export const PerfProfilerView: React.FC<PerfProfilerViewProps> = ({
       }
     }
     return placed;
-  }, [roofOps, viewport.toSvgX, viewport.toSvgY, innerW, innerH]);
+  }, [roofOps, trimmedOpQuery, matchesOpQuery, viewport.toSvgX, viewport.toSvgY, innerW, innerH]);
 
   const handleRoofDotClick = (e: React.MouseEvent, clickedRow: FlatOpRow) => {
     e.stopPropagation();
@@ -1114,13 +1174,21 @@ export const PerfProfilerView: React.FC<PerfProfilerViewProps> = ({
                           );
                         })}
 
-                        {/* Scatter Dots (sorted largest-radius-first so small dots remain clickable!) */}
+                        {/* Scatter Dots (sorted largest-radius-first; dims non-matches when searching) */}
                         {roofOps.map((row) => {
                           const cx = viewport.toSvgX(row.op.arithmetic_intensity);
                           const cy = viewport.toSvgY(row.op.attained_tflops);
                           const r = Math.max(3.5, Math.min(12, 3 + Math.sqrt(row.pctStep) * 1.4));
                           const isSel = row.op.exec_op_id === selectedExecOpId;
+                          const isMatch = matchesOpQuery(row);
                           const color = boundColor(row.op.bound_by).hex;
+                          const opacity = isSel
+                            ? 0.98
+                            : trimmedOpQuery
+                            ? isMatch
+                              ? 0.94
+                              : 0.14
+                            : 0.74;
                           return (
                             <circle
                               key={row.op.exec_op_id}
@@ -1128,9 +1196,15 @@ export const PerfProfilerView: React.FC<PerfProfilerViewProps> = ({
                               cy={cy}
                               r={r}
                               fill={color}
-                              fillOpacity={isSel ? 0.96 : 0.74}
-                              stroke={isSel ? 'var(--ink-primary)' : '#ffffff'}
-                              strokeWidth={isSel ? 2.2 : 1}
+                              fillOpacity={opacity}
+                              stroke={
+                                isSel
+                                  ? 'var(--ink-primary)'
+                                  : trimmedOpQuery && isMatch
+                                  ? 'var(--ink-primary)'
+                                  : '#ffffff'
+                              }
+                              strokeWidth={isSel ? 2.2 : trimmedOpQuery && isMatch ? 1.5 : 1}
                               className="cursor-pointer"
                               onMouseEnter={() => setHoveredRow(row)}
                               onMouseLeave={() => setHoveredRow(null)}
@@ -1258,41 +1332,100 @@ export const PerfProfilerView: React.FC<PerfProfilerViewProps> = ({
                     )}
                   </div>
 
-                  {/* Non-FLOP Collective / Launch Strip (0-FLOP ops that cannot plot on Roofline) */}
+                  {/* Collapsible Compact Non-FLOP Collective / Launch Bar */}
                   {nonFlopOps.length > 0 && (
                     <div
                       data-testid="roofline-nonflop-strip"
-                      className="px-2 py-1.5 rounded bg-[var(--bg-chrome)] border border-[var(--border-hairline)] space-y-1"
+                      className="rounded bg-[var(--bg-chrome)] border border-[var(--border-hairline)] overflow-hidden"
                     >
-                      <div className="flex items-center justify-between text-[9.5px] font-semibold uppercase tracking-wider text-[var(--ink-muted)]">
-                        <span>Non-FLOP Collectives &amp; Launch Ops (off-Roofline)</span>
-                        <span className="font-mono-code">
-                          {nonFlopOps.reduce((s, r) => s + r.pctStep, 0).toFixed(1)}% of step
-                        </span>
+                      <div className="px-2 py-1 flex items-center justify-between gap-2 text-[10px]">
+                        <button
+                          type="button"
+                          onClick={() => setNonFlopExpanded((v) => !v)}
+                          className="inline-flex items-center gap-1 font-semibold text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] shrink-0"
+                        >
+                          {nonFlopExpanded ? (
+                            <ChevronDown className="w-3 h-3" />
+                          ) : (
+                            <ChevronRight className="w-3 h-3" />
+                          )}
+                          <span>Non-FLOP Ops ({nonFlopOps.length})</span>
+                          <span className="font-mono-code font-normal text-[var(--ink-muted)]">
+                            · {nonFlopOps.reduce((s, r) => s + r.pctStep, 0).toFixed(1)}%
+                          </span>
+                        </button>
+
+                        {!nonFlopExpanded && (
+                          <div className="flex items-center gap-1 min-w-0 overflow-hidden">
+                            {nonFlopOps.slice(0, 2).map((row) => {
+                              const bc = boundColor(row.op.bound_by);
+                              const isSel = row.op.exec_op_id === selectedExecOpId;
+                              return (
+                                <button
+                                  key={row.op.exec_op_id}
+                                  type="button"
+                                  onClick={() => onSelectOp(row.op)}
+                                  className={`px-1.5 py-[1px] rounded border text-[9.5px] font-mono-code inline-flex items-center gap-1 truncate max-w-[130px] ${
+                                    isSel
+                                      ? 'border-[var(--ink-primary)] ring-1 ring-[var(--ink-primary)]'
+                                      : 'border-[var(--border-hairline)] hover:border-[var(--border-strong)]'
+                                  }`}
+                                  style={{ background: bc.bg, color: bc.text }}
+                                  title={`${row.op.display_label}: ${row.totalTimeMs.toFixed(3)}ms (${row.pctStep.toFixed(1)}%)`}
+                                >
+                                  <span className="truncate font-semibold">{row.op.display_label}</span>
+                                  <span className="shrink-0">{row.pctStep.toFixed(1)}%</span>
+                                </button>
+                              );
+                            })}
+                            {nonFlopOps.length > 2 && (
+                              <button
+                                type="button"
+                                onClick={() => setNonFlopExpanded(true)}
+                                className="px-1.5 py-[1px] rounded bg-[var(--bg-surface)] border border-[var(--border-hairline)] text-[9.5px] font-mono-code text-[var(--ink-muted)] hover:text-[var(--ink-primary)] shrink-0"
+                              >
+                                +{nonFlopOps.length - 2}
+                              </button>
+                            )}
+                          </div>
+                        )}
                       </div>
-                      <div className="flex flex-wrap gap-1">
-                        {nonFlopOps.slice(0, 8).map((row) => {
-                          const bc = boundColor(row.op.bound_by);
-                          const isSel = row.op.exec_op_id === selectedExecOpId;
-                          return (
-                            <button
-                              key={row.op.exec_op_id}
-                              type="button"
-                              onClick={() => onSelectOp(row.op)}
-                              className={`px-2 py-0.5 rounded border text-[10px] font-mono-code inline-flex items-center gap-1 transition-colors ${
-                                isSel
-                                  ? 'border-[var(--ink-primary)] ring-1 ring-[var(--ink-primary)]'
-                                  : 'border-[var(--border-hairline)] hover:border-[var(--border-strong)]'
-                              }`}
-                              style={{ background: bc.bg, color: bc.text }}
-                              title={`${row.op.display_label}: ${row.totalTimeMs.toFixed(3)}ms (${row.pctStep.toFixed(1)}%) — Click to inspect SoL`}
-                            >
-                              <span className="font-semibold truncate max-w-[140px]">{row.op.display_label}</span>
-                              <span>{row.pctStep.toFixed(1)}%</span>
-                            </button>
-                          );
-                        })}
-                      </div>
+
+                      {nonFlopExpanded && (
+                        <div className="border-t border-[var(--border-hairline)] max-h-[116px] overflow-y-auto divide-y divide-[var(--border-hairline)]/60">
+                          {nonFlopOps.map((row) => {
+                            const bc = boundColor(row.op.bound_by);
+                            const isSel = row.op.exec_op_id === selectedExecOpId;
+                            return (
+                              <button
+                                key={row.op.exec_op_id}
+                                type="button"
+                                onClick={() => onSelectOp(row.op)}
+                                className={`w-full px-2.5 py-1 flex items-center justify-between gap-2 text-left text-[10.5px] transition-colors ${
+                                  isSel
+                                    ? 'bg-[var(--accent-blue-soft)]'
+                                    : 'hover:bg-[var(--bg-hover)]'
+                                }`}
+                              >
+                                <span className="inline-flex items-center gap-1.5 min-w-0">
+                                  <i className="w-2 h-2 rounded-full shrink-0" style={{ background: bc.hex }} />
+                                  <span className="truncate font-medium text-[var(--ink-primary)]">
+                                    {row.op.display_label}
+                                  </span>
+                                  {row.repeatCount > 1 && (
+                                    <span className="font-mono-code text-[9.5px] text-[var(--ink-muted)] shrink-0">
+                                      ×{row.repeatCount}
+                                    </span>
+                                  )}
+                                </span>
+                                <span className="font-mono-code text-[10px] text-[var(--ink-secondary)] shrink-0">
+                                  {row.totalTimeMs.toFixed(3)}ms ({row.pctStep.toFixed(1)}%)
+                                </span>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      )}
                     </div>
                   )}
 
@@ -1312,8 +1445,8 @@ export const PerfProfilerView: React.FC<PerfProfilerViewProps> = ({
                   </div>
                 </div>
 
-                {/* Right: Step Breakdown Waterfall + Always-Visible vLLM vs Eager A/B Fusion Delta */}
-                <div className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-3 flex flex-col justify-between gap-3">
+                {/* Right: Step Breakdown Waterfall + Top-5 Contributors + HBM Traffic Mix + Fusion Delta */}
+                <div className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-3 flex flex-col gap-3">
                   <div className="space-y-2">
                     <div className="text-[12px] font-semibold text-[var(--ink-primary)] flex items-center gap-1.5">
                       <Flame className="w-3.5 h-3.5 text-[var(--accent-amber)]" />
@@ -1363,6 +1496,121 @@ export const PerfProfilerView: React.FC<PerfProfilerViewProps> = ({
                       })}
                     </div>
                   </div>
+
+                  {/* Top-5 Critical-Path Operator Contributors (1-click inspect in Op SoL) */}
+                  {topContributors.length > 0 && (
+                    <div className="space-y-1.5 pt-2 border-t border-[var(--border-hairline)]">
+                      <div className="flex items-center justify-between text-[10px] font-semibold uppercase tracking-wider text-[var(--ink-muted)]">
+                        <span>Top Bottleneck Operators</span>
+                        <span className="font-mono-code">
+                          Top {topContributors.length} ={' '}
+                          {topContributors.reduce((s, r) => s + r.pctStep, 0).toFixed(0)}% of step
+                        </span>
+                      </div>
+                      <div className="space-y-1">
+                        {topContributors.map((row) => {
+                          const bc = boundColor(row.op.bound_by);
+                          const isSel = row.op.exec_op_id === selectedExecOpId;
+                          return (
+                            <button
+                              key={row.op.exec_op_id}
+                              type="button"
+                              onClick={() => onSelectOp(row.op)}
+                              className={`w-full text-left px-2 py-1 rounded transition-colors ${
+                                isSel
+                                  ? 'bg-[var(--accent-blue-soft)]'
+                                  : 'hover:bg-[var(--bg-hover)]'
+                              }`}
+                              title={`${row.op.display_label} (${row.op.bound_by}): ${row.totalTimeMs.toFixed(3)} ms — Click to open Op SoL`}
+                            >
+                              <div className="flex items-center justify-between gap-2 text-[10.5px]">
+                                <span className="inline-flex items-center gap-1.5 min-w-0">
+                                  <i className="w-2 h-2 rounded-full shrink-0" style={{ background: bc.hex }} />
+                                  <span className="truncate font-medium text-[var(--ink-primary)]">
+                                    {row.op.display_label}
+                                  </span>
+                                  {row.repeatCount > 1 && (
+                                    <span className="font-mono-code text-[9.5px] text-[var(--ink-muted)] shrink-0">
+                                      ×{row.repeatCount}
+                                    </span>
+                                  )}
+                                </span>
+                                <span className="font-mono-code text-[10px] text-[var(--ink-secondary)] shrink-0">
+                                  <strong className="text-[var(--ink-primary)]">{row.pctStep.toFixed(1)}%</strong>{' '}
+                                  ({row.totalTimeMs.toFixed(2)}ms)
+                                </span>
+                              </div>
+                              <div className="mt-0.5 h-1 w-full rounded-full bg-[var(--bg-subtle)] overflow-hidden">
+                                <div
+                                  style={{
+                                    width: `${Math.max(2, Math.min(100, row.pctStep))}%`,
+                                    background: bc.hex,
+                                  }}
+                                  className="h-full rounded-full"
+                                />
+                              </div>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Step HBM Traffic Mix (Weights | KV | SSM | Act I/O) */}
+                  {step.total_hbm_bytes > 0 && (
+                    <div className="space-y-1 pt-2 border-t border-[var(--border-hairline)]">
+                      <div className="flex items-center justify-between text-[10px] font-semibold uppercase tracking-wider text-[var(--ink-muted)]">
+                        <span>Step HBM Traffic Mix</span>
+                        <span className="font-mono-code text-[var(--ink-secondary)]">
+                          {formatBytes(step.total_hbm_bytes)}
+                        </span>
+                      </div>
+                      <div className="h-2 w-full rounded-full bg-[var(--bg-subtle)] overflow-hidden flex">
+                        {[
+                          { label: 'Weights', bytes: step.total_weight_bytes, color: '#2563eb' },
+                          { label: 'KV Read', bytes: step.total_kv_bytes, color: '#0f766e' },
+                          { label: 'SSM State', bytes: step.total_state_bytes, color: '#0e7490' },
+                          { label: 'Act I/O', bytes: step.total_act_io_bytes, color: '#d97706' },
+                        ].map((seg) => {
+                          const pct = (seg.bytes / Math.max(step.total_hbm_bytes, 1)) * 100;
+                          if (pct <= 0.3) return null;
+                          return (
+                            <div
+                              key={seg.label}
+                              style={{ width: `${pct}%`, background: seg.color }}
+                              title={`${seg.label}: ${formatBytes(seg.bytes)} (${pct.toFixed(1)}%)`}
+                            />
+                          );
+                        })}
+                      </div>
+                      <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[10px] font-mono-code text-[var(--ink-secondary)]">
+                        {step.total_weight_bytes > 0 && (
+                          <span className="inline-flex items-center gap-1">
+                            <i className="w-1.5 h-1.5 rounded-full bg-[#2563eb]" />
+                            W {((step.total_weight_bytes / step.total_hbm_bytes) * 100).toFixed(0)}%
+                          </span>
+                        )}
+                        {step.total_kv_bytes > 0 && (
+                          <span className="inline-flex items-center gap-1">
+                            <i className="w-1.5 h-1.5 rounded-full bg-[#0f766e]" />
+                            KV {((step.total_kv_bytes / step.total_hbm_bytes) * 100).toFixed(0)}%
+                          </span>
+                        )}
+                        {step.total_state_bytes > 0 && (
+                          <span className="inline-flex items-center gap-1">
+                            <i className="w-1.5 h-1.5 rounded-full bg-[#0e7490]" />
+                            SSM {((step.total_state_bytes / step.total_hbm_bytes) * 100).toFixed(0)}%
+                          </span>
+                        )}
+                        {step.total_act_io_bytes > 0 && (
+                          <span className="inline-flex items-center gap-1">
+                            <i className="w-1.5 h-1.5 rounded-full bg-[#d97706]" />
+                            Act {((step.total_act_io_bytes / step.total_hbm_bytes) * 100).toFixed(0)}%
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  )}
 
                   {/* Always-Visible vLLM vs Eager A/B Fusion Delta Card (both modes!) */}
                   {fd ? (
@@ -1440,10 +1688,44 @@ export const PerfProfilerView: React.FC<PerfProfilerViewProps> = ({
               <div className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] overflow-hidden">
                 <div className="px-3 py-2 border-b border-[var(--border-hairline)] bg-[var(--bg-chrome)] flex flex-wrap items-center justify-between gap-2">
                   <div className="text-[12px] font-semibold text-[var(--ink-primary)]">
-                    Operator Bottlenecks ({filteredRows.length} lowered ops across {evalResult.stages.length} stage
-                    templates)
+                    Operator Bottlenecks ({filteredRows.length}
+                    {filteredRows.length !== flatRows.length ? ` of ${flatRows.length}` : ''} lowered ops ·{' '}
+                    {evalResult.stages.length} stages)
                   </div>
-                  <div className="flex items-center gap-2 text-[11px]">
+                  <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                    {/* Operator Search Input (also highlights Roofline dots; `/` shortcut) */}
+                    <div className="relative flex items-center">
+                      <Search className="w-3 h-3 text-[var(--ink-muted)] absolute left-2 pointer-events-none" />
+                      <input
+                        ref={opSearchRef}
+                        type="text"
+                        data-testid="perf-op-search"
+                        value={opQuery}
+                        onChange={(e) => setOpQuery(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' && filteredRows.length > 0) {
+                            onSelectOp(filteredRows[0].op);
+                          } else if (e.key === 'Escape') {
+                            setOpQuery('');
+                            (e.target as HTMLInputElement).blur();
+                          }
+                        }}
+                        placeholder="Find op (/)…"
+                        aria-label="Find operator by name, role, or stage"
+                        className="h-6 w-44 pl-6 pr-5 rounded border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[11px] font-mono-code text-[var(--ink-primary)] placeholder:font-sans placeholder:text-[var(--ink-muted)] focus:outline-none focus:border-[var(--accent-blue)]"
+                      />
+                      {opQuery && (
+                        <button
+                          type="button"
+                          onClick={() => setOpQuery('')}
+                          className="absolute right-1 p-0.5 text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
+                          aria-label="Clear operator search"
+                        >
+                          <X className="w-3 h-3" />
+                        </button>
+                      )}
+                    </div>
+
                     <div className="inline-flex rounded border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-0.5">
                       {(['all', 'compute', 'memory', 'comm', 'launch'] as const).map((b) => (
                         <button
@@ -1491,14 +1773,24 @@ export const PerfProfilerView: React.FC<PerfProfilerViewProps> = ({
                         <th className="py-1.5 px-2 text-right">Jump</th>
                       </tr>
                     </thead>
-                    <tbody className="divide-y divide-[var(--border-hairline)] font-mono-code">
-                      {filteredRows.map((row) => {
+                    <tbody ref={tableBodyRef} className="divide-y divide-[var(--border-hairline)] font-mono-code">
+                      {filteredRows.length === 0 ? (
+                        <tr>
+                          <td colSpan={11} className="py-6 text-center font-sans text-xs text-[var(--ink-muted)]">
+                            No operators match &ldquo;{opQuery}&rdquo;
+                            {boundFilter !== 'all' ? ` in ${boundFilter}-bound filter` : ''}.
+                          </td>
+                        </tr>
+                      ) : (
+                      filteredRows.map((row) => {
                         const isSel = row.op.exec_op_id === selectedExecOpId;
                         const bc = boundColor(row.op.bound_by);
                         const hasOrigins = row.op.origin_node_ids.length > 0;
+                        const isSynthComm = isSyntheticCollective(row.op);
                         return (
                           <tr
                             key={row.op.exec_op_id}
+                            data-op-id={row.op.exec_op_id}
                             onClick={() => onSelectOp(row.op)}
                             title={row.op.formula}
                             className={`cursor-pointer transition-colors ${
@@ -1555,21 +1847,27 @@ export const PerfProfilerView: React.FC<PerfProfilerViewProps> = ({
                                       onRevealOpInXRay(row.op, boundFilter !== 'all');
                                     }}
                                     className="p-1 rounded hover:bg-[var(--bg-subtle)] text-[var(--ink-secondary)] hover:text-[var(--accent-blue)]"
-                                    title="Reveal in Architecture X-Ray (G)"
+                                    title={
+                                      isSynthComm
+                                        ? 'Reveal collective insertion anchor in X-Ray (G)'
+                                        : 'Reveal in Architecture X-Ray (G)'
+                                    }
                                   >
                                     <Layers className="w-3.5 h-3.5" />
                                   </button>
-                                  <button
-                                    type="button"
-                                    onClick={(e) => {
-                                      e.stopPropagation();
-                                      onOpenCodeForOp(row.op);
-                                    }}
-                                    className="p-1 rounded hover:bg-[var(--bg-subtle)] text-[var(--ink-secondary)] hover:text-[var(--accent-amber)]"
-                                    title="Open synced HF Python source (C)"
-                                  >
-                                    <Code2 className="w-3.5 h-3.5" />
-                                  </button>
+                                  {!isSynthComm && (
+                                    <button
+                                      type="button"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        onOpenCodeForOp(row.op);
+                                      }}
+                                      className="p-1 rounded hover:bg-[var(--bg-subtle)] text-[var(--ink-secondary)] hover:text-[var(--accent-amber)]"
+                                      title="Open synced HF Python source (C)"
+                                    >
+                                      <Code2 className="w-3.5 h-3.5" />
+                                    </button>
+                                  )}
                                 </div>
                               ) : (
                                 <span
@@ -1582,7 +1880,8 @@ export const PerfProfilerView: React.FC<PerfProfilerViewProps> = ({
                             </td>
                           </tr>
                         );
-                      })}
+                      })
+                      )}
                     </tbody>
                   </table>
                 </div>

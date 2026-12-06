@@ -1,13 +1,20 @@
 import React, { useMemo } from 'react';
-import { Activity, Code2, Layers, PanelRightClose } from 'lucide-react';
+import { Activity, ArrowUpRight, Code2, Layers, PanelRightClose } from 'lucide-react';
 import type { GraphEdge, GraphNode, ModelIR, SourceRef, WhatIfState } from '../types/ir';
 import type { EvalResult, HardwareSpec, OpCost } from '../types/perf';
-import { boundColor } from '../lib/perfApi';
+import {
+  boundColor,
+  findMatchingExecOpsForNode,
+  isSyntheticCollective,
+} from '../lib/perfApi';
 import { InspectorDetails } from './InspectorDetails';
 import { OpSolInspector } from './OpSolInspector';
 import { CodePane } from './CodePane';
 
 export type InspectorTab = 'details' | 'code';
+
+const EMPTY_LINE_SET = new Set<number>();
+const EMPTY_CALL_CHAIN: SourceRef[] = [];
 
 interface RightInspectorProps {
   mode: 'perf' | 'xray';
@@ -35,6 +42,7 @@ interface RightInspectorProps {
   onJumpToCodeRef: (ref: SourceRef) => void;
   onRevealOpInXRay?: (op: OpCost) => void;
   onOpenCodeForOp?: (op: OpCost) => void;
+  onInspectExecOpInProfiler?: (op: OpCost) => void;
 }
 
 export const RightInspector: React.FC<RightInspectorProps> = ({
@@ -63,33 +71,45 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
   onJumpToCodeRef,
   onRevealOpInXRay,
   onOpenCodeForOp,
+  onInspectExecOpInProfiler,
 }) => {
   const hasNodeCode = Boolean(selectedNode && selectedNode.source_refs.length > 0);
   const fileCount = Object.keys(ir.sources).length;
 
-  // For X-Ray mode: find matching sharded SoL summary for the selected ModelIR node
+  // For X-Ray mode: find matching ExecutionIR op(s) for the selected ModelIR node (leaf OR container!)
+  const nodeSolMatches = useMemo(() => {
+    if (mode !== 'xray' || !perfEval?.step || !selectedNode) return [];
+    return findMatchingExecOpsForNode(ir, perfEval, selectedNode.id);
+  }, [mode, ir, perfEval, selectedNode]);
+
   const nodeSolSummary = useMemo(() => {
-    if (mode !== 'xray' || !perfEval?.step || !selectedNode) return null;
-    const totalStepS = Math.max(perfEval.step.t_step_s, 1e-12);
-    let totalS = 0;
-    const matchedOps: OpCost[] = [];
-    for (const sc of perfEval.stages) {
-      for (const oc of sc.op_costs) {
-        if (oc.origin_node_ids.includes(selectedNode.id)) {
-          totalS += (oc.t_total_s * sc.repeat_count) / Math.max(1, oc.origin_node_ids.length);
-          matchedOps.push(oc);
-        }
-      }
-    }
-    if (!matchedOps.length) return null;
-    const primary = matchedOps[0];
+    if (!nodeSolMatches.length) return null;
+    const primary = nodeSolMatches[0];
+    const totalMs = nodeSolMatches.reduce((s, m) => s + m.totalTimeMs, 0);
+    const totalPct = nodeSolMatches.reduce((s, m) => s + m.pctStep, 0);
     return {
-      timeMs: totalS * 1e3,
-      pctStep: (totalS / totalStepS) * 100,
-      boundBy: primary.bound_by,
-      shape: primary.per_rank_shape,
+      primaryOp: primary.op,
+      matchCount: nodeSolMatches.length,
+      timeMs: totalMs,
+      pctStep: totalPct,
+      boundBy: primary.op.bound_by,
     };
-  }, [mode, perfEval, selectedNode]);
+  }, [nodeSolMatches]);
+
+  // For Perf mode: detect if currently selected op is a pure synthetic collective (no HF source line)
+  const syntheticOpNotice = useMemo(() => {
+    if (mode !== 'perf' || !selectedExecOp?.op) return null;
+    const op = selectedExecOp.op;
+    if (!isSyntheticCollective(op) && op.origin_node_ids.length > 0) return null;
+    const anchorId = op.origin_node_ids[0] ?? null;
+    const anchorNode = anchorId ? ir.nodes.find((n) => n.id === anchorId) : null;
+    return {
+      opLabel: op.display_label,
+      anchorNodeId: anchorId,
+      anchorLabel: anchorNode?.label ?? null,
+      onJumpAnchor: anchorId ? () => onRevealOpInXRay?.(op) : undefined,
+    };
+  }, [mode, selectedExecOp, ir.nodes, onRevealOpInXRay]);
 
   return (
     <aside
@@ -183,23 +203,21 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
             />
           ) : (
             <div className="h-full flex flex-col min-h-0">
-              {/* Compact Sharded SoL Context Banner on X-Ray when perfEval is active */}
+              {/* Compact Sharded SoL Context Banner on X-Ray with 1-Click Jump Back to Profiler */}
               {nodeSolSummary && perfEval && (
-                <div className="px-3.5 py-2 border-b border-[var(--border-hairline)] bg-[var(--bg-chrome)]/60 flex flex-wrap items-center justify-between gap-1.5 text-[10.5px] font-mono-code shrink-0">
-                  <div className="flex items-center gap-1.5">
-                    <span className="font-sans text-[10px] font-semibold uppercase tracking-wider text-[var(--ink-muted)]">
-                      Active SoL
+                <div
+                  data-testid="xray-sol-context-banner"
+                  className="px-3.5 py-2 border-b border-[var(--border-hairline)] bg-[var(--bg-chrome)]/60 flex flex-wrap items-center justify-between gap-1.5 text-[10.5px] font-mono-code shrink-0"
+                >
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    <span className="font-sans text-[10px] font-semibold uppercase tracking-wider text-[var(--ink-muted)] shrink-0">
+                      SoL
                     </span>
-                    <strong className="text-[var(--ink-primary)]">
-                      {perfEval.hardware_id.toUpperCase()} · {perfEval.strategy_label}
-                    </strong>
-                  </div>
-                  <div className="flex items-center gap-1.5">
-                    <span className="text-[var(--ink-primary)] font-semibold">
+                    <span className="text-[var(--ink-primary)] font-semibold shrink-0">
                       {nodeSolSummary.timeMs.toFixed(2)}ms ({nodeSolSummary.pctStep.toFixed(1)}%)
                     </span>
                     <span
-                      className="px-1.5 py-[1px] rounded text-[9px] font-semibold uppercase"
+                      className="px-1.5 py-[1px] rounded text-[9px] font-semibold uppercase shrink-0"
                       style={{
                         background: boundColor(nodeSolSummary.boundBy).bg,
                         color: boundColor(nodeSolSummary.boundBy).text,
@@ -208,6 +226,18 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                       {nodeSolSummary.boundBy}
                     </span>
                   </div>
+                  {onInspectExecOpInProfiler && (
+                    <button
+                      type="button"
+                      data-testid="xray-inspect-in-profiler-btn"
+                      onClick={() => onInspectExecOpInProfiler(nodeSolSummary.primaryOp)}
+                      className="font-sans px-2 py-0.5 rounded border border-[var(--accent-blue)]/40 bg-[var(--accent-blue-soft)] text-[var(--accent-blue)] text-[10.5px] font-medium inline-flex items-center gap-1 hover:opacity-90 shrink-0"
+                      title={`Jump to ${nodeSolSummary.primaryOp.display_label} in Perf & Roofline Profiler`}
+                    >
+                      <span>Profile op</span>
+                      <ArrowUpRight className="w-3 h-3" />
+                    </button>
+                  )}
                 </div>
               )}
               <div className="flex-1 min-h-0 overflow-hidden">
@@ -228,15 +258,16 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
         ) : (
           <CodePane
             ir={ir}
-            selectedNode={selectedNode}
+            selectedNode={syntheticOpNotice ? null : selectedNode}
             activeFile={activeFile}
             onSelectFile={onSelectFile}
-            highlightedLines={highlightedLines}
-            callChain={callChain}
-            scrollToLine={scrollToLine}
+            highlightedLines={syntheticOpNotice ? EMPTY_LINE_SET : highlightedLines}
+            callChain={syntheticOpNotice ? EMPTY_CALL_CHAIN : callChain}
+            scrollToLine={syntheticOpNotice ? null : scrollToLine}
             scrollNonce={scrollNonce}
             whatIf={whatIf}
-            lineMatchInfo={lineMatchInfo}
+            lineMatchInfo={syntheticOpNotice ? null : lineMatchInfo}
+            syntheticOpNotice={syntheticOpNotice}
             onClickLine={onClickCodeLine}
             onJumpToRef={onJumpToCodeRef}
             onOpenDetails={() => onChangeTab('details')}

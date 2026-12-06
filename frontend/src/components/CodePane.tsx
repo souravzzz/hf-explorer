@@ -9,7 +9,7 @@ import {
 } from '@codemirror/view';
 import { python } from '@codemirror/lang-python';
 import { defaultHighlightStyle, syntaxHighlighting } from '@codemirror/language';
-import { ArrowRight, ChevronRight, FileCode2, LocateFixed } from 'lucide-react';
+import { ArrowRight, ChevronRight, FileCode2, Info, LocateFixed } from 'lucide-react';
 import type { GraphNode, ModelIR, SourceRef, WhatIfState } from '../types/ir';
 import {
   evalNodeCost,
@@ -29,6 +29,12 @@ interface CodePaneProps {
   scrollNonce: number;
   whatIf: WhatIfState;
   lineMatchInfo: { current: number; total: number; line: number } | null;
+  syntheticOpNotice?: {
+    opLabel: string;
+    anchorNodeId?: string | null;
+    anchorLabel?: string | null;
+    onJumpAnchor?: () => void;
+  } | null;
   onClickLine: (fileId: string, lineNumber: number, colOffset?: number) => void;
   onJumpToRef: (ref: SourceRef) => void;
   onOpenDetails: () => void;
@@ -111,6 +117,7 @@ export const CodePane: React.FC<CodePaneProps> = ({
   scrollNonce,
   whatIf,
   lineMatchInfo,
+  syntheticOpNotice = null,
   onClickLine,
   onJumpToRef,
   onOpenDetails,
@@ -268,6 +275,31 @@ export const CodePane: React.FC<CodePaneProps> = ({
       className="h-full w-full flex flex-col bg-[var(--bg-surface)] overflow-hidden"
       data-testid="code-pane"
     >
+      {/* Notice for synthetic distributed collectives (no single-GPU HF modeling_*.py line) */}
+      {syntheticOpNotice && (
+        <div
+          data-testid="code-synthetic-op-notice"
+          className="px-3 py-2 border-b border-[var(--border-hairline)] bg-[var(--accent-blue-soft)]/60 flex flex-wrap items-center justify-between gap-2 text-[11px] text-[var(--ink-secondary)] shrink-0"
+        >
+          <span className="inline-flex items-center gap-1.5 min-w-0">
+            <Info className="w-3.5 h-3.5 text-[var(--accent-blue)] shrink-0" />
+            <span>
+              <strong className="text-[var(--ink-primary)]">{syntheticOpNotice.opLabel}</strong> is a synthetic collective inserted by{' '}
+              <code className="font-mono-code text-[10px]">ParallelismCompiler</code> — no single-GPU line exists in Hugging Face source.
+            </span>
+          </span>
+          {syntheticOpNotice.anchorNodeId && syntheticOpNotice.onJumpAnchor && (
+            <button
+              type="button"
+              onClick={syntheticOpNotice.onJumpAnchor}
+              className="px-2 py-0.5 rounded border border-[var(--accent-blue)]/40 bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)] text-[10.5px] font-medium text-[var(--accent-blue)] shrink-0"
+            >
+              Insertion site{syntheticOpNotice.anchorLabel ? `: ${syntheticOpNotice.anchorLabel}` : ''} in X-Ray →
+            </button>
+          )}
+        </div>
+      )}
+
       {/* Synced Node Context Strip (1-line pulse + 1-click jump back to Details) */}
       {selectedSummary && (
         <div

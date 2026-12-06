@@ -25,7 +25,13 @@ import {
 } from './components/TraceProgressModal';
 import { getAncestorIds, mapCodeLineToNode, mapNodeToCode } from './lib/sourceSync';
 import { streamTraceProgress, TraceStreamError } from './lib/traceStream';
-import { evaluatePerf, fetchPerfMetadata, pinCompositeKey } from './lib/perfApi';
+import {
+  evaluatePerf,
+  fetchPerfMetadata,
+  findMatchingExecOpsForNode,
+  isSyntheticCollective,
+  pinCompositeKey,
+} from './lib/perfApi';
 import {
   DEFAULT_PARALLEL_CONFIG,
   type EvalResult,
@@ -869,6 +875,7 @@ export const App: React.FC = () => {
       setSelectedEdge(null);
       setSelectedNodeId(nodeId);
       setSecondaryHighlightedNodeIds(new Set());
+      setDrillFromOpLabel(null);
       setFocusOrigin(nodeId ? 'diagram' : null);
       setLineMatchInfo(null);
       if (nodeId) {
@@ -1069,6 +1076,15 @@ export const App: React.FC = () => {
       setSelectedExecOpId(op.exec_op_id);
       setPerfInspectorOpen(true);
       setInspectorTab('details');
+      // Pure synthetic collectives (AllReduce/AllToAll/P2P) have no HF source line — clear
+      // selectedNodeId & scrollToLine so HF Source never highlights unrelated lines!
+      if (isSyntheticCollective(op)) {
+        setSelectedEdge(null);
+        setSelectedNodeId(null);
+        setScrollToLine(null);
+        setLineMatchInfo(null);
+        return;
+      }
       const origin = op.origin_node_ids[0];
       if (origin && ir) {
         setSelectedEdge(null);
@@ -1077,9 +1093,20 @@ export const App: React.FC = () => {
         syncCodeToNode(origin);
       } else {
         setSelectedNodeId(null);
+        setScrollToLine(null);
       }
     },
     [ir, syncCodeToNode]
+  );
+
+  const handleInspectExecOpInProfiler = useCallback(
+    (op: OpCost) => {
+      setSelectedExecOpId(op.exec_op_id);
+      setPerfInspectorOpen(true);
+      setInspectorTab('details');
+      setWorkspaceTab('perf');
+    },
+    []
   );
 
   const handleRevealOpInXRay = useCallback(
@@ -1098,11 +1125,21 @@ export const App: React.FC = () => {
   const handleOpenCodeForOp = useCallback(
     (op: OpCost) => {
       setSelectedExecOpId(op.exec_op_id);
-      const origin = op.origin_node_ids[0];
-      if (!origin) return;
-      setSelectedNodeId(origin);
       setPerfInspectorOpen(true);
       setInspectorTab('code');
+      if (isSyntheticCollective(op)) {
+        setSelectedNodeId(null);
+        setScrollToLine(null);
+        setLineMatchInfo(null);
+        return;
+      }
+      const origin = op.origin_node_ids[0];
+      if (!origin) {
+        setSelectedNodeId(null);
+        setScrollToLine(null);
+        return;
+      }
+      setSelectedNodeId(origin);
       syncCodeToNode(origin);
     },
     [syncCodeToNode]
@@ -1207,6 +1244,12 @@ export const App: React.FC = () => {
     if (!ir || !selectedNodeId) return null;
     return ir.nodes.find((n) => n.id === selectedNodeId) ?? null;
   }, [ir, selectedNodeId]);
+
+  const matchedExecOpForXRay = useMemo(() => {
+    if (workspaceTab !== 'xray' || !selectedNodeId) return null;
+    const hits = findMatchingExecOpsForNode(ir, perfEval, selectedNodeId);
+    return hits[0]?.op ?? null;
+  }, [workspaceTab, ir, perfEval, selectedNodeId]);
 
   const highlightedLines = useMemo(() => {
     return codeSync.linesByFile[activeFile] || new Set<number>();
@@ -1317,7 +1360,9 @@ export const App: React.FC = () => {
                         deployment={perfDeployment}
                         perfEval={perfEval}
                         drillFromOpLabel={drillFromOpLabel}
+                        matchedExecOp={matchedExecOpForXRay}
                         onBackToProfiler={() => setWorkspaceTab('perf')}
+                        onInspectMatchedOpInProfiler={handleInspectExecOpInProfiler}
                       />
                       <div className="flex-1 min-h-0 overflow-hidden">
                         <DiagramCanvas
@@ -1408,6 +1453,7 @@ export const App: React.FC = () => {
                         onJumpToCodeRef={handleJumpToCodeRef}
                         onRevealOpInXRay={(op) => handleRevealOpInXRay(op, false)}
                         onOpenCodeForOp={handleOpenCodeForOp}
+                        onInspectExecOpInProfiler={handleInspectExecOpInProfiler}
                       />
                     </div>
                   </>

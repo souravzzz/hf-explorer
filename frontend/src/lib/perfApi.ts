@@ -1,5 +1,7 @@
+import type { ModelIR } from '../types/ir';
 import type {
   EvalResult,
+  OpCost,
   ParallelConfig,
   PerfMetaResponse,
   SweepPoint,
@@ -236,4 +238,80 @@ export function formatParallelShort(p: ParallelConfig): string {
 
 export function pinCompositeKey(pt: SweepPoint): string {
   return `${pt.point_id}|${pt.phase}|${pt.engine}|${pt.kv_dtype ?? 'auto'}`;
+}
+
+/**
+ * Pure synthetic collectives inserted by ParallelismCompiler (AllReduce, AllToAll, P2P, etc.)
+ * have no single-GPU source line in Hugging Face modeling_*.py; their origin_node_ids only
+ * mark an insertion boundary anchor.
+ */
+export function isSyntheticCollective(op: Pick<OpCost, 'kind' | 'role'>): boolean {
+  return op.kind === 'comm' && op.role === 'comm';
+}
+
+export interface MatchedExecOp {
+  op: OpCost;
+  stageLabel: string;
+  repeatCount: number;
+  totalTimeMs: number;
+  pctStep: number;
+}
+
+/**
+ * Resolve the ExecutionIR op(s) corresponding to a ModelIR node (direct origin match first,
+ * falling back to descendant nodes if the user selected a container block like SelfAttention/MLP).
+ */
+export function findMatchingExecOpsForNode(
+  ir: ModelIR | null,
+  perfEval: EvalResult | null,
+  nodeId: string | null
+): MatchedExecOp[] {
+  if (!ir || !perfEval?.step || !nodeId) return [];
+  const totalStepS = Math.max(perfEval.step.t_step_s, 1e-12);
+
+  const collect = (idSet: Set<string>): MatchedExecOp[] => {
+    const hits: MatchedExecOp[] = [];
+    for (const sc of perfEval.stages) {
+      for (const oc of sc.op_costs) {
+        if (isSyntheticCollective(oc)) continue;
+        if (oc.origin_node_ids.some((oid) => idSet.has(oid))) {
+          const tS = oc.t_total_s * sc.repeat_count;
+          hits.push({
+            op: oc,
+            stageLabel: sc.label,
+            repeatCount: sc.repeat_count,
+            totalTimeMs: tS * 1e3,
+            pctStep: (tS / totalStepS) * 100,
+          });
+        }
+      }
+    }
+    hits.sort((a, b) => b.totalTimeMs - a.totalTimeMs);
+    return hits;
+  };
+
+  const direct = collect(new Set([nodeId]));
+  if (direct.length > 0) return direct;
+
+  // Container fallback: collect all descendant ModelIR node IDs
+  const childrenByParent = new Map<string, string[]>();
+  for (const n of ir.nodes) {
+    if (!n.parent_id) continue;
+    const arr = childrenByParent.get(n.parent_id) ?? [];
+    arr.push(n.id);
+    childrenByParent.set(n.parent_id, arr);
+  }
+  const descendants = new Set<string>();
+  const queue = [nodeId];
+  while (queue.length > 0) {
+    const cur = queue.pop()!;
+    for (const ch of childrenByParent.get(cur) ?? []) {
+      if (!descendants.has(ch)) {
+        descendants.add(ch);
+        queue.push(ch);
+      }
+    }
+  }
+  if (descendants.size === 0) return [];
+  return collect(descendants);
 }

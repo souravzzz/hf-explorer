@@ -10,7 +10,7 @@ import {
 } from 'lucide-react';
 import type { ModelIR } from '../types/ir';
 import type { EvalResult, HardwareSpec, OpCost } from '../types/perf';
-import { boundColor } from '../lib/perfApi';
+import { boundColor, isSyntheticCollective } from '../lib/perfApi';
 import { formatBytes, formatFlops } from '../lib/metricsEval';
 
 interface OpSolInspectorProps {
@@ -105,6 +105,7 @@ export const OpSolInspector: React.FC<OpSolInspectorProps> = ({
   };
 
   const hasOrigins = selectedOp.origin_node_ids.length > 0;
+  const isSynthComm = isSyntheticCollective(selectedOp);
 
   return (
     <div
@@ -174,7 +175,25 @@ export const OpSolInspector: React.FC<OpSolInspectorProps> = ({
         </div>
 
         {/* Cross-tab Drill-Down Actions */}
-        {hasOrigins ? (
+        {isSynthComm ? (
+          <div className="space-y-1.5">
+            <div className="px-2.5 py-1.5 rounded bg-[var(--bg-subtle)] text-[10.5px] text-[var(--ink-muted)]">
+              Synthetic distributed collective inserted by <code className="font-mono-code">ParallelismCompiler</code> (no single-GPU line in Hugging Face <code className="font-mono-code">modeling_*.py</code>).
+            </div>
+            {hasOrigins && (
+              <button
+                type="button"
+                data-testid="op-reveal-xray-btn"
+                onClick={() => onRevealOpInXRay(selectedOp)}
+                className="w-full h-7 px-2.5 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)] text-[11px] font-medium text-[var(--ink-primary)] inline-flex items-center justify-center gap-1.5"
+                title="Highlight the ModelIR boundary where this collective is inserted (G)"
+              >
+                <Layers className="w-3.5 h-3.5 text-[var(--accent-blue)]" />
+                <span>View Insertion Anchor in X-Ray (G)</span>
+              </button>
+            )}
+          </div>
+        ) : hasOrigins ? (
           <div className="flex items-center gap-1.5">
             <button
               type="button"
@@ -199,7 +218,7 @@ export const OpSolInspector: React.FC<OpSolInspectorProps> = ({
           </div>
         ) : (
           <div className="px-2.5 py-1.5 rounded bg-[var(--bg-subtle)] text-[10.5px] text-[var(--ink-muted)]">
-            Synthetic distributed collective inserted by <code className="font-mono-code">ParallelismCompiler</code> (no direct ModelIR node).
+            Synthetic op with no direct ModelIR node mapping.
           </div>
         )}
       </div>
@@ -389,7 +408,9 @@ export const OpSolInspector: React.FC<OpSolInspectorProps> = ({
           {selectedOp.origin_node_ids.length > 0 && (
             <div className="space-y-1">
               <div className="text-[10px] text-[var(--ink-muted)]">
-                Constituent ModelIR nodes ({selectedOp.origin_node_ids.length}):
+                {isSynthComm
+                  ? `Insertion boundary anchor (${selectedOp.origin_node_ids.length}):`
+                  : `Constituent ModelIR nodes (${selectedOp.origin_node_ids.length}):`}
               </div>
               <div className="space-y-1">
                 {selectedOp.origin_node_ids.map((oid) => {
