@@ -120,13 +120,23 @@ def compile_cell(
 
     # Pass 2: Engine Fusion (absorbs AllReduce+Add+RMSNorm, FlashAttn, MLA decode, QKV, Gate+Up, SiLU+Mul)
     fused_prog, fusions = apply_fusion(dist.program, policy, phase=phase)
+    # Propagate representative ShardAssignment from absorbed pre-fusion ops onto fused_op_id
+    shard_plan = dict(dist.shard_plan)
+    for fr in fusions:
+        if fr.fused_op_id not in shard_plan:
+            for src_id in fr.absorbed_op_ids:
+                if src_id in shard_plan:
+                    shard_plan[fr.fused_op_id] = shard_plan[src_id].model_copy(
+                        update={"exec_op_id": fr.fused_op_id}
+                    )
+                    break
     return CellPlan(
         program=fused_prog,
         eager_program=dist.program if keep_eager_program else None,
         engine=policy.engine,
         phase=phase,
         parallel=pc,
-        shard_plan=dist.shard_plan,
+        shard_plan=shard_plan,
         pp_stage_map=dist.pp_stage_map,
         fusions=fusions,
         refusal=None,

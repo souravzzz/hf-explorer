@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -6,13 +6,25 @@ import {
   ChevronDown,
   ChevronRight,
   Copy,
+  Crosshair,
   Download,
+  Hand,
+  Info,
   Loader2,
+  Maximize2,
+  Minus,
   Pin,
+  Plus,
+  RefreshCw,
+  RotateCcw,
+  ScatterChart,
+  Table2,
   X,
 } from 'lucide-react';
+import type { ModelMeta, WhatIfState } from '../types/ir';
 import type {
   HardwareSpec,
+  PrunedCell,
   SweepPoint,
   SweepResult,
   SweepSpec,
@@ -20,23 +32,38 @@ import type {
 import {
   boundColor,
   buildSweepYaml,
+  pinCompositeKey,
   runPerfSweep,
   sweepPointsToCsv,
 } from '../lib/perfApi';
+import {
+  formatLogTick,
+  useLogPlotViewport,
+  type LogDomain,
+} from '../lib/useLogPlotViewport';
+import { BufferedNumberControl, SEQ_PRESETS } from './BufferedNumberControl';
 
 interface ParetoSweepViewProps {
+  isActive: boolean;
   modelId: string;
   revision: string;
+  fetchSafetensors: boolean;
   isMoE: boolean;
-  phase: 'prefill' | 'decode';
+  taskArchetype: ModelMeta['task_archetype'];
+  whatIf: WhatIfState;
+  onWhatIfChange: (next: WhatIfState) => void;
   engine: 'vllm' | 'eager';
   kvDtype: string | null;
+  prefixLen: number;
   hardwareList: HardwareSpec[];
+  pinnedPts: SweepPoint[];
+  onTogglePin: (pt: SweepPoint) => void;
+  onClearPins: () => void;
   onInspectPoint: (point: SweepPoint, targetTab: 'perf' | 'xray') => void;
 }
 
 const GPU_OPTIONS = [1, 2, 4, 8, 16, 32];
-const CONTEXT_OPTIONS = [
+const CONTEXT_QUICK = [
   { label: '1K', value: 1024 },
   { label: '4K', value: 4096 },
   { label: '16K', value: 16384 },
@@ -54,40 +81,79 @@ function hwColor(hwId: string, idx: number): string {
   return palette[idx % palette.length];
 }
 
+const PLOT_LAYOUT = {
+  width: 780,
+  height: 390,
+  padL: 62,
+  padR: 24,
+  padT: 24,
+  padB: 42,
+};
+
 export const ParetoSweepView: React.FC<ParetoSweepViewProps> = ({
+  isActive,
   modelId,
   revision,
+  fetchSafetensors,
   isMoE,
-  phase,
+  taskArchetype,
+  whatIf,
+  onWhatIfChange,
   engine,
   kvDtype,
+  prefixLen,
   hardwareList,
+  pinnedPts,
+  onTogglePin,
+  onClearPins,
   onInspectPoint,
 }) => {
+  const phase = whatIf.execMode;
+  const contextLen = phase === 'decode' ? whatIf.kvLen : whatIf.seqLen;
+
   const [selectedHws, setSelectedHws] = useState<string[]>(['b200', 'mi355x']);
   const [selectedGpus, setSelectedGpus] = useState<number[]>([1, 2, 4, 8, 16]);
   const [selectedStrategies, setSelectedStrategies] = useState<('tp' | 'dp_ep' | 'tp_ep' | 'pp')[]>(
     isMoE ? ['tp', 'dp_ep', 'tp_ep'] : ['tp', 'pp']
   );
-  const [contextLen, setContextLen] = useState<number>(4096);
   const [maxLatencyMs, setMaxLatencyMs] = useState<string>('');
   const [showDominated, setShowDominated] = useState<boolean>(true);
   const [showPruned, setShowPruned] = useState<boolean>(false);
+  const [prunedCodeFilter, setPrunedCodeFilter] = useState<string>('all');
+  const [viewMode, setViewMode] = useState<'chart' | 'table'>('chart');
+  const [tableSort, setTableSort] = useState<'user' | 'gpu' | 'lat' | 'hbm'>('user');
 
   const [result, setResult] = useState<SweepResult | null>(null);
   const [loading, setLoading] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
   const [hoveredPt, setHoveredPt] = useState<SweepPoint | null>(null);
   const [focusedPt, setFocusedPt] = useState<SweepPoint | null>(null);
-  const [pinnedPts, setPinnedPts] = useState<SweepPoint[]>([]);
   const [copiedYaml, setCopiedYaml] = useState<boolean>(false);
+  const [reevalNonce, setReevalNonce] = useState<number>(0);
 
-  // Keep strategy defaults synced when switching between Dense and MoE models
+  const lastFetchedKeyRef = useRef<string | null>(null);
+  const bypassNextRef = useRef<boolean>(false);
+
+  // Reset strategies & local focus when model changes
   useEffect(() => {
     setSelectedStrategies(isMoE ? ['tp', 'dp_ep', 'tp_ep'] : ['tp', 'pp']);
-    setPinnedPts([]);
     setFocusedPt(null);
+    setHoveredPt(null);
+    setResult(null);
+    setError(null);
+    lastFetchedKeyRef.current = null;
   }, [modelId, isMoE]);
+
+  const setContextLen = useCallback(
+    (nextVal: number) => {
+      if (phase === 'decode') {
+        onWhatIfChange({ ...whatIf, kvLen: nextVal });
+      } else {
+        onWhatIfChange({ ...whatIf, seqLen: nextVal });
+      }
+    },
+    [phase, whatIf, onWhatIfChange]
+  );
 
   const sweepSpec: SweepSpec = useMemo(() => {
     const parsedMax = parseFloat(maxLatencyMs);
@@ -107,24 +173,57 @@ export const ParetoSweepView: React.FC<ParetoSweepViewProps> = ({
       batches: phase === 'decode' ? [1, 4, 8, 16, 32, 64, 128, 256, 'max'] : [1, 2, 4, 8, 'max'],
       seq_lens: [contextLen],
       kv_lens: [contextLen],
-      prefix_len: 0,
+      prefix_len: phase === 'prefill' ? Math.min(prefixLen, Math.max(0, contextLen - 1)) : 0,
       output_tokens: 512,
       kv_dtype: kvDtype,
       sla,
       shard_overrides: {},
       cap_tp_to_node: true,
     };
-  }, [selectedHws, engine, phase, selectedGpus, selectedStrategies, contextLen, kvDtype, maxLatencyMs]);
+  }, [
+    selectedHws,
+    engine,
+    phase,
+    selectedGpus,
+    selectedStrategies,
+    contextLen,
+    prefixLen,
+    kvDtype,
+    maxLatencyMs,
+  ]);
 
+  const requestKey = useMemo(
+    () => JSON.stringify({ modelId, revision, fetchSafetensors, sweepSpec, reevalNonce }),
+    [modelId, revision, fetchSafetensors, sweepSpec, reevalNonce]
+  );
+
+  // Lazy fetch: only fires when Tab 1 is active AND spec/model changed since last fetch
   useEffect(() => {
+    if (!isActive) return;
+    if (lastFetchedKeyRef.current === requestKey) return;
     const controller = new AbortController();
+    const bypassCache = bypassNextRef.current;
+    bypassNextRef.current = false;
+
     setLoading(true);
     setError(null);
-    runPerfSweep({ target: modelId, revision, spec: sweepSpec, signal: controller.signal })
+    runPerfSweep({
+      target: modelId,
+      revision,
+      fetchSafetensors,
+      bypassCache,
+      spec: sweepSpec,
+      signal: controller.signal,
+    })
       .then((res) => {
         if (!controller.signal.aborted) {
+          lastFetchedKeyRef.current = requestKey;
           setResult(res);
           setLoading(false);
+          // Auto-expand pruned ledger if every cell was pruned
+          if (res.points.length === 0 && res.pruned.length > 0) {
+            setShowPruned(true);
+          }
         }
       })
       .catch((err) => {
@@ -134,7 +233,13 @@ export const ParetoSweepView: React.FC<ParetoSweepViewProps> = ({
         }
       });
     return () => controller.abort();
-  }, [modelId, revision, sweepSpec]);
+  }, [isActive, requestKey, modelId, revision, fetchSafetensors, sweepSpec]);
+
+  const triggerReeval = (bypassCache: boolean) => {
+    bypassNextRef.current = bypassCache;
+    lastFetchedKeyRef.current = null;
+    setReevalNonce((n) => n + 1);
+  };
 
   const toggleItem = <T,>(list: T[], item: T, setter: (next: T[]) => void) => {
     if (list.includes(item)) {
@@ -142,15 +247,6 @@ export const ParetoSweepView: React.FC<ParetoSweepViewProps> = ({
     } else {
       setter([...list, item]);
     }
-  };
-
-  const handlePinPoint = (pt: SweepPoint) => {
-    setPinnedPts((prev) => {
-      if (prev.some((p) => p.point_id === pt.point_id)) {
-        return prev.filter((p) => p.point_id !== pt.point_id);
-      }
-      return [...prev, pt].slice(-4);
-    });
   };
 
   const handleCopyYaml = () => {
@@ -166,51 +262,43 @@ export const ParetoSweepView: React.FC<ParetoSweepViewProps> = ({
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `${modelId.replace(/[^a-zA-Z0-9_-]/g, '_')}_sweep.csv`;
+    a.download = `${modelId.replace(/[^a-zA-Z0-9_-]/g, '_')}_${phase}_sweep.csv`;
     a.click();
     URL.revokeObjectURL(url);
   };
 
-  // Pareto SVG layout (log-log or linear-adaptive)
-  const plotW = 760;
-  const plotH = 380;
-  const padL = 62;
-  const padR = 24;
-  const padT = 22;
-  const padB = 42;
-  const innerW = plotW - padL - padR;
-  const innerH = plotH - padT - padB;
+  const innerW = PLOT_LAYOUT.width - PLOT_LAYOUT.padL - PLOT_LAYOUT.padR;
+  const innerH = PLOT_LAYOUT.height - PLOT_LAYOUT.padT - PLOT_LAYOUT.padB;
 
   const visiblePoints = useMemo(() => {
     if (!result) return [];
     return showDominated ? result.points : result.points.filter((p) => p.is_pareto);
   }, [result, showDominated]);
 
-  const bounds = useMemo(() => {
+  const defaultDomain: LogDomain = useMemo(() => {
     const pts = result?.points ?? [];
-    if (!pts.length) return { minX: 1, maxX: 1000, minY: 1, maxY: 10000 };
-    const xs = pts.map((p) => Math.max(0.1, p.tok_s_per_user));
-    const ys = pts.map((p) => Math.max(0.1, p.tok_s_per_gpu));
+    if (!pts.length) return { xMin: 0, xMax: 3, yMin: 0, yMax: 4 };
+    const xs = pts.map((p) => Math.max(0.05, p.tok_s_per_user));
+    const ys = pts.map((p) => Math.max(0.05, p.tok_s_per_gpu));
+    const minLx = Math.log10(Math.min(...xs));
+    const maxLx = Math.log10(Math.max(...xs));
+    const minLy = Math.log10(Math.min(...ys));
+    const maxLy = Math.log10(Math.max(...ys));
+    const padX = Math.max(0.15, (maxLx - minLx) * 0.12);
+    const padY = Math.max(0.15, (maxLy - minLy) * 0.14);
     return {
-      minX: Math.min(...xs) * 0.8,
-      maxX: Math.max(...xs) * 1.2,
-      minY: Math.min(...ys) * 0.8,
-      maxY: Math.max(...ys) * 1.25,
+      xMin: minLx - padX,
+      xMax: maxLx + padX,
+      yMin: minLy - padY,
+      yMax: maxLy + padY,
     };
   }, [result]);
 
-  const logX = (v: number) => {
-    const lo = Math.log10(Math.max(0.1, bounds.minX));
-    const hi = Math.log10(Math.max(bounds.minX * 1.1, bounds.maxX));
-    const lv = Math.log10(Math.max(0.1, v));
-    return padL + ((lv - lo) / Math.max(0.01, hi - lo)) * innerW;
-  };
-  const logY = (v: number) => {
-    const lo = Math.log10(Math.max(0.1, bounds.minY));
-    const hi = Math.log10(Math.max(bounds.minY * 1.1, bounds.maxY));
-    const lv = Math.log10(Math.max(0.1, v));
-    return padT + innerH - ((lv - lo) / Math.max(0.01, hi - lo)) * innerH;
-  };
+  const viewport = useLogPlotViewport({
+    layout: PLOT_LAYOUT,
+    defaultDomain,
+    resetKey: `${modelId}:${phase}:${contextLen}`,
+  });
 
   const paretoCurves = useMemo(() => {
     if (!result) return [];
@@ -228,47 +316,115 @@ export const ParetoSweepView: React.FC<ParetoSweepViewProps> = ({
     }));
   }, [result]);
 
-  // SLA interactivity cutoff line on X axis (for decode: min tok/s/u = 1000 / max_tpot_ms)
-  const slaMinX = useMemo(() => {
+  // SLA diagnostics
+  const parsedSlaMs = useMemo(() => {
     const v = parseFloat(maxLatencyMs);
-    if (!Number.isFinite(v) || v <= 0) return null;
-    if (phase === 'decode') return 1000 / v;
-    return contextLen / (v / 1000);
-  }, [maxLatencyMs, phase, contextLen]);
+    return Number.isFinite(v) && v > 0 ? v : null;
+  }, [maxLatencyMs]);
 
-  const xTicks = useMemo(() => {
-    const lo = Math.floor(Math.log10(Math.max(0.1, bounds.minX)));
-    const hi = Math.ceil(Math.log10(Math.max(1, bounds.maxX)));
-    const out: number[] = [];
-    for (let p = lo; p <= hi; p++) {
-      for (const m of [1, 2, 5]) {
-        const val = m * 10 ** p;
-        if (val >= bounds.minX && val <= bounds.maxX) out.push(val);
+  const slaMinX = useMemo(() => {
+    if (parsedSlaMs == null) return null;
+    return phase === 'decode' ? 1000 / parsedSlaMs : contextLen / (parsedSlaMs / 1000);
+  }, [parsedSlaMs, phase, contextLen]);
+
+  const slaStats = useMemo(() => {
+    if (!result || parsedSlaMs == null) return null;
+    const matching = result.points.filter((p) => p.meets_sla).length;
+    const lats = result.points
+      .map((p) => (phase === 'decode' ? p.tpot_ms : p.ttft_ms) ?? p.t_step_ms)
+      .filter((v) => Number.isFinite(v) && v > 0);
+    const bestMs = lats.length ? Math.min(...lats) : null;
+    return { matching, total: result.points.length, bestMs };
+  }, [result, parsedSlaMs, phase]);
+
+  // Non-overlapping inline labels on key Pareto frontier knees
+  const frontierLabels = useMemo(() => {
+    const placed: { x: number; y: number; text: string; color: string; id: string }[] = [];
+    for (const curve of paretoCurves) {
+      const pts = curve.pts;
+      if (!pts.length) continue;
+      // Pick endpoints + highest-curvature interior knees first
+      const candidates: SweepPoint[] = [];
+      if (pts.length <= 4) {
+        candidates.push(...pts);
+      } else {
+        candidates.push(pts[0], pts[pts.length - 1], pts[Math.floor(pts.length / 2)]);
+        for (let i = 1; i < pts.length - 1; i++) {
+          if (!candidates.includes(pts[i])) candidates.push(pts[i]);
+        }
+      }
+      for (const pt of candidates) {
+        const cx = viewport.toSvgX(pt.tok_s_per_user);
+        const cy = viewport.toSvgY(pt.tok_s_per_gpu);
+        if (
+          cx < PLOT_LAYOUT.padL + 10 ||
+          cx > PLOT_LAYOUT.padL + innerW - 10 ||
+          cy < PLOT_LAYOUT.padT + 14 ||
+          cy > PLOT_LAYOUT.padT + innerH - 10
+        ) {
+          continue;
+        }
+        const overlaps = placed.some(
+          (p) => Math.abs(p.x - cx) < 76 && Math.abs(p.y - (cy - 10)) < 15
+        );
+        if (!overlaps && placed.length < 8) {
+          placed.push({
+            id: pt.point_id,
+            x: cx,
+            y: cy - 10,
+            text: `${pt.strategy_label} B=${pt.batch_size}`,
+            color: curve.color,
+          });
+        }
       }
     }
-    return out.slice(0, 8);
-  }, [bounds]);
+    return placed;
+  }, [paretoCurves, viewport.toSvgX, viewport.toSvgY, innerW, innerH]);
 
-  const yTicks = useMemo(() => {
-    const lo = Math.floor(Math.log10(Math.max(0.1, bounds.minY)));
-    const hi = Math.ceil(Math.log10(Math.max(1, bounds.maxY)));
-    const out: number[] = [];
-    for (let p = lo; p <= hi; p++) {
-      for (const m of [1, 2, 5]) {
-        const val = m * 10 ** p;
-        if (val >= bounds.minY && val <= bounds.maxY) out.push(val);
-      }
+  // Grouped "Why Pruned?" summary
+  const prunedGroups = useMemo(() => {
+    const byCode = new Map<string, PrunedCell[]>();
+    for (const pr of result?.pruned ?? []) {
+      const arr = byCode.get(pr.refusal.code) ?? [];
+      arr.push(pr);
+      byCode.set(pr.refusal.code, arr);
     }
-    return out.slice(0, 7);
-  }, [bounds]);
+    return Array.from(byCode.entries()).sort((a, b) => b[1].length - a[1].length);
+  }, [result?.pruned]);
+
+  const filteredPruned = useMemo(() => {
+    const all = result?.pruned ?? [];
+    if (prunedCodeFilter === 'all') return all;
+    return all.filter((p) => p.refusal.code === prunedCodeFilter);
+  }, [result?.pruned, prunedCodeFilter]);
+
+  // Sortable table rows for [Table] view
+  const tableRows = useMemo(() => {
+    const base = showDominated
+      ? (result?.points ?? [])
+      : (result?.points ?? []).filter((p) => p.is_pareto);
+    return [...base].sort((a, b) => {
+      if (tableSort === 'gpu') return b.tok_s_per_gpu - a.tok_s_per_gpu;
+      if (tableSort === 'lat') {
+        const la = (a.tpot_ms ?? a.ttft_ms ?? a.t_step_ms);
+        const lb = (b.tpot_ms ?? b.ttft_ms ?? b.t_step_ms);
+        return la - lb;
+      }
+      if (tableSort === 'hbm') return b.memory_utilization_pct - a.memory_utilization_pct;
+      return b.tok_s_per_user - a.tok_s_per_user;
+    });
+  }, [result?.points, showDominated, tableSort]);
+
+  const pinnedKeys = useMemo(() => new Set(pinnedPts.map(pinCompositeKey)), [pinnedPts]);
 
   const renderMarker = (pt: SweepPoint, cx: number, cy: number, color: string) => {
     const isFocused = focusedPt?.point_id === pt.point_id;
-    const isPinned = pinnedPts.some((p) => p.point_id === pt.point_id);
-    const opacity = pt.is_pareto ? 0.95 : pt.meets_sla ? 0.32 : 0.14;
-    const sz = pt.is_pareto ? (isFocused ? 7 : 5.5) : 3.5;
+    const isHovered = hoveredPt?.point_id === pt.point_id;
+    const isPinned = pinnedKeys.has(pinCompositeKey(pt));
+    const opacity = pt.is_pareto ? 0.96 : pt.meets_sla ? 0.34 : 0.15;
+    const sz = pt.is_pareto ? (isFocused || isHovered ? 7.2 : 5.6) : (isFocused || isHovered ? 5 : 3.5);
     const stroke = isFocused || isPinned ? 'var(--ink-primary)' : '#ffffff';
-    const sw = isFocused || isPinned ? 2 : 1;
+    const sw = isFocused ? 2.2 : isPinned ? 1.8 : 1;
 
     if (pt.strategy_family === 'dp_ep') {
       return (
@@ -319,10 +475,16 @@ export const ParetoSweepView: React.FC<ParetoSweepViewProps> = ({
     );
   };
 
+  const isNonCausal =
+    taskArchetype !== 'causal_lm' && taskArchetype !== 'vlm';
+
   return (
-    <div data-testid="pareto-sweep-view" className="h-full w-full flex min-h-0 overflow-hidden bg-[var(--bg-canvas)]">
-      {/* Left Filter Rail */}
-      <aside className="w-[240px] shrink-0 border-r border-[var(--border-hairline)] bg-[var(--bg-chrome)] p-3 overflow-y-auto space-y-4 text-[11.5px]">
+    <div
+      data-testid="pareto-sweep-view"
+      className="h-full w-full flex min-h-0 overflow-hidden bg-[var(--bg-canvas)]"
+    >
+      {/* Left Sweep Configuration Rail */}
+      <aside className="w-[244px] shrink-0 border-r border-[var(--border-hairline)] bg-[var(--bg-chrome)] p-3 overflow-y-auto space-y-4 text-[11.5px]">
         <div>
           <div className="text-[10px] font-semibold uppercase tracking-wider text-[var(--ink-muted)] mb-1.5">
             Hardware Compare
@@ -416,12 +578,12 @@ export const ParetoSweepView: React.FC<ParetoSweepViewProps> = ({
           </div>
         </div>
 
-        <div>
-          <div className="text-[10px] font-semibold uppercase tracking-wider text-[var(--ink-muted)] mb-1.5">
+        <div className="space-y-1.5">
+          <div className="text-[10px] font-semibold uppercase tracking-wider text-[var(--ink-muted)]">
             {phase === 'decode' ? 'KV Context Length' : 'Prefill Prompt Length'}
           </div>
           <div className="flex flex-wrap gap-1">
-            {CONTEXT_OPTIONS.map((c) => (
+            {CONTEXT_QUICK.map((c) => (
               <button
                 key={c.value}
                 type="button"
@@ -429,24 +591,47 @@ export const ParetoSweepView: React.FC<ParetoSweepViewProps> = ({
                 className={`px-2 py-0.5 rounded font-mono-code text-[11px] border ${
                   contextLen === c.value
                     ? 'bg-[var(--accent)] text-[var(--accent-fg)] border-[var(--accent)]'
-                    : 'bg-[var(--bg-surface)] text-[var(--ink-secondary)] border-[var(--border-hairline)]'
+                    : 'bg-[var(--bg-surface)] text-[var(--ink-secondary)] border-[var(--border-hairline)] hover:border-[var(--border-strong)]'
                 }`}
               >
                 {c.label}
               </button>
             ))}
           </div>
+          <div className="px-2 py-1 rounded border border-[var(--border-hairline)] bg-[var(--bg-surface)] flex items-center justify-between">
+            <BufferedNumberControl
+              label={phase === 'decode' ? 'Custom KV' : 'Custom S'}
+              title="Exact context length (synced with Profiler & X-Ray)"
+              value={contextLen}
+              min={1}
+              max={131072}
+              widthClass="w-16"
+              presets={SEQ_PRESETS}
+              onCommit={setContextLen}
+            />
+          </div>
         </div>
 
         <div>
-          <div className="text-[10px] font-semibold uppercase tracking-wider text-[var(--ink-muted)] mb-1.5">
-            Optional SLA Cutoff ({phase === 'decode' ? 'Max TPOT ms' : 'Max TTFT ms'})
+          <div className="flex items-center justify-between mb-1">
+            <span className="text-[10px] font-semibold uppercase tracking-wider text-[var(--ink-muted)]">
+              SLA Cutoff ({phase === 'decode' ? 'Max TPOT ms' : 'Max TTFT ms'})
+            </span>
+            {maxLatencyMs && (
+              <button
+                type="button"
+                onClick={() => setMaxLatencyMs('')}
+                className="text-[10px] text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
+              >
+                Clear
+              </button>
+            )}
           </div>
           <input
             type="number"
             min="0"
             step="5"
-            placeholder={phase === 'decode' ? 'e.g. 30 ms' : 'e.g. 2000 ms'}
+            placeholder={phase === 'decode' ? 'e.g. 25 ms' : 'e.g. 2000 ms'}
             value={maxLatencyMs}
             onChange={(e) => setMaxLatencyMs(e.target.value)}
             className="w-full h-7 px-2 rounded border border-[var(--border-hairline)] bg-[var(--bg-surface)] font-mono-code text-[11.5px] text-[var(--ink-primary)] focus:outline-none focus:border-[var(--accent-blue)]"
@@ -483,290 +668,823 @@ export const ParetoSweepView: React.FC<ParetoSweepViewProps> = ({
         </div>
       </aside>
 
-      {/* Main Pareto Canvas + Action Bar + Compare Tray + Pruned Drawer */}
+      {/* Main Pareto Canvas + Decoupled Action Bar + Pinned Tray + Grouped Pruned Ledger */}
       <section className="flex-1 min-w-0 overflow-y-auto p-4 space-y-3">
+        {/* Header Bar */}
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
             <h2 className="text-[14px] font-semibold text-[var(--ink-primary)] flex items-center gap-2">
-              <span>Parallelism Strategy Sweep & 2D Pareto Frontier</span>
-              {loading && <Loader2 className="w-3.5 h-3.5 animate-spin text-[var(--ink-muted)]" />}
+              <span>Parallelism Strategy Sweep &amp; 2D Pareto Frontier</span>
+              <span className="font-mono-code text-[10.5px] px-1.5 py-0.5 rounded bg-[var(--bg-subtle)] text-[var(--ink-secondary)] uppercase">
+                {phase} · {phase === 'decode' ? `KV=${contextLen}` : `S=${contextLen}`}
+              </span>
+              {loading && <Loader2 className="w-3.5 h-3.5 animate-spin text-[var(--accent-blue)]" />}
             </h2>
             {result && (
               <p className="text-[11px] text-[var(--ink-muted)] font-mono-code mt-0.5">
-                {result.cells_compiled} cells · {result.points_evaluated} points in {result.elapsed_ms.toFixed(0)} ms ·{' '}
+                {result.cells_compiled} cells · {result.points_evaluated} pts in {result.elapsed_ms.toFixed(0)} ms ·{' '}
                 <strong className="text-[var(--ink-primary)]">{result.pareto_ids.length} Pareto</strong> /{' '}
                 {result.points.length} feasible / {result.pruned.length} pruned
               </p>
             )}
           </div>
 
-          <div className="flex items-center gap-3 text-[11px] font-mono-code">
-            {paretoCurves.map((c) => (
-              <span key={c.hwId} className="inline-flex items-center gap-1.5">
-                <i className="w-3 h-0.5 inline-block" style={{ background: c.color }} />
-                <strong style={{ color: c.color }}>{c.hwId.toUpperCase()}</strong>
-              </span>
-            ))}
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => triggerReeval(true)}
+              disabled={loading}
+              className="h-7 px-2.5 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)] text-[11px] font-medium text-[var(--ink-secondary)] inline-flex items-center gap-1.5 disabled:opacity-45"
+              title="Force fresh sweep evaluation bypassing PerfCache (?bypass_cache=true)"
+            >
+              <RefreshCw className={`w-3 h-3 ${loading ? 'animate-spin' : ''}`} />
+              <span>Re-eval</span>
+            </button>
+
+            <div
+              className="inline-flex rounded-md border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-0.5"
+              role="group"
+              aria-label="Sweep view mode"
+            >
+              <button
+                type="button"
+                onClick={() => setViewMode('chart')}
+                className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-medium ${
+                  viewMode === 'chart'
+                    ? 'bg-[var(--bg-surface)] text-[var(--ink-primary)] shadow-2xs'
+                    : 'text-[var(--ink-muted)] hover:text-[var(--ink-primary)]'
+                }`}
+              >
+                <ScatterChart className="w-3 h-3" />
+                <span>Chart</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setViewMode('table')}
+                className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-medium ${
+                  viewMode === 'table'
+                    ? 'bg-[var(--bg-surface)] text-[var(--ink-primary)] shadow-2xs'
+                    : 'text-[var(--ink-muted)] hover:text-[var(--ink-primary)]'
+                }`}
+              >
+                <Table2 className="w-3 h-3" />
+                <span>Frontier Table</span>
+              </button>
+            </div>
           </div>
         </div>
 
-        {error && (
-          <div className="rounded-lg border border-[#fecaca] bg-[#fef2f2] p-3 text-xs text-[#991b1b]">
-            {error}
+        {/* Non-causal info hint if user switched to decode */}
+        {isNonCausal && phase === 'decode' && (
+          <div className="rounded-lg border border-[#bfdbfe] bg-[#eff6ff] px-3 py-2 text-[11.5px] text-[#1e40af] flex items-center justify-between gap-2">
+            <span className="inline-flex items-center gap-1.5">
+              <Info className="w-3.5 h-3.5 shrink-0" />
+              <span>
+                This model is a <strong>{taskArchetype}</strong> architecture — Prefill throughput is typically primary over autoregressive Decode.
+              </span>
+            </span>
+            <button
+              type="button"
+              onClick={() => onWhatIfChange({ ...whatIf, execMode: 'prefill' })}
+              className="px-2 py-0.5 rounded bg-white border border-[#93c5fd] text-[11px] font-medium hover:bg-[#dbeafe] shrink-0"
+            >
+              Switch to Prefill
+            </button>
           </div>
         )}
 
-        {/* Interactive 2D Pareto Chart */}
-        <div className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-3">
-          <svg viewBox={`0 0 ${plotW} ${plotH}`} className="w-full h-auto max-h-[420px] overflow-visible">
-            {/* SLA Shaded Feasible Region */}
-            {slaMinX != null && slaMinX >= bounds.minX && slaMinX <= bounds.maxX && (
-              <g>
-                <rect
-                  x={logX(slaMinX)}
-                  y={padT}
-                  width={Math.max(0, padL + innerW - logX(slaMinX))}
-                  height={innerH}
-                  fill="#10b981"
-                  fillOpacity={0.07}
+        {/* API Error Banner with Retry */}
+        {error && (
+          <div className="rounded-lg border border-[#fecaca] bg-[#fef2f2] p-3 text-xs text-[#991b1b] flex items-center justify-between gap-3">
+            <span>{error}</span>
+            <button
+              type="button"
+              onClick={() => triggerReeval(false)}
+              className="px-2.5 py-1 rounded bg-white border border-[#fca5a5] text-[11px] font-medium hover:bg-[#fee2e2] shrink-0"
+            >
+              Retry
+            </button>
+          </div>
+        )}
+
+        {/* 0-SLA Match Guidance Banner */}
+        {slaStats && slaStats.total > 0 && slaStats.matching === 0 && (
+          <div
+            data-testid="sla-empty-banner"
+            className="rounded-lg border border-[#fcd34d] bg-[var(--accent-amber-soft)] px-3 py-2 text-[11.5px] text-[#92400e] flex flex-wrap items-center justify-between gap-2"
+          >
+            <span className="inline-flex items-center gap-1.5">
+              <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+              <span>
+                <strong>0 of {slaStats.total}</strong> feasible configs meet ≤ {parsedSlaMs} ms{' '}
+                {phase === 'decode' ? 'TPOT' : 'TTFT'}
+                {slaStats.bestMs != null
+                  ? ` (fastest achieved: ${slaStats.bestMs.toFixed(2)} ms)`
+                  : ''}
+                . Relax the cutoff or add larger GPU counts.
+              </span>
+            </span>
+            <button
+              type="button"
+              onClick={() => setMaxLatencyMs('')}
+              className="px-2 py-0.5 rounded bg-white border border-[#f59e0b]/50 text-[11px] font-medium hover:bg-[#fef3c7] shrink-0"
+            >
+              Clear SLA
+            </button>
+          </div>
+        )}
+
+        {/* Main View: Zoomable 2D Pareto Chart OR Sortable Frontier Table */}
+        {viewMode === 'chart' ? (
+          <div className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-3 space-y-2">
+            {/* Chart Toolbar: Zoom Controls + HW Legend */}
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-1">
+                <div className="inline-flex items-center rounded border border-[var(--border-hairline)] bg-[var(--bg-chrome)] p-0.5">
+                  <button
+                    type="button"
+                    onClick={viewport.zoomIn}
+                    className="p-1 rounded hover:bg-[var(--bg-surface)] text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]"
+                    title="Zoom in"
+                    aria-label="Zoom in"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={viewport.zoomOut}
+                    className="p-1 rounded hover:bg-[var(--bg-surface)] text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]"
+                    title="Zoom out"
+                    aria-label="Zoom out"
+                  >
+                    <Minus className="w-3.5 h-3.5" />
+                  </button>
+                  <div className="w-px h-3.5 bg-[var(--border-hairline)] mx-0.5" />
+                  <button
+                    type="button"
+                    onClick={() => viewport.setMode('box')}
+                    className={`px-1.5 py-0.5 rounded text-[10.5px] font-medium inline-flex items-center gap-1 ${
+                      viewport.mode === 'box'
+                        ? 'bg-[var(--bg-surface)] text-[var(--ink-primary)] shadow-2xs'
+                        : 'text-[var(--ink-muted)] hover:text-[var(--ink-primary)]'
+                    }`}
+                    title="Drag a marquee box to zoom into Pareto knees"
+                  >
+                    <Crosshair className="w-3 h-3" />
+                    <span>Box</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => viewport.setMode('pan')}
+                    className={`px-1.5 py-0.5 rounded text-[10.5px] font-medium inline-flex items-center gap-1 ${
+                      viewport.mode === 'pan'
+                        ? 'bg-[var(--bg-surface)] text-[var(--ink-primary)] shadow-2xs'
+                        : 'text-[var(--ink-muted)] hover:text-[var(--ink-primary)]'
+                    }`}
+                    title="Drag to pan (or hold Shift+drag in Box mode)"
+                  >
+                    <Hand className="w-3 h-3" />
+                    <span>Pan</span>
+                  </button>
+                  <div className="w-px h-3.5 bg-[var(--border-hairline)] mx-0.5" />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const front = (result?.points ?? []).filter((p) => p.is_pareto);
+                      const src = front.length ? front : (result?.points ?? []);
+                      viewport.fitToPoints(
+                        src.map((p) => p.tok_s_per_user),
+                        src.map((p) => p.tok_s_per_gpu)
+                      );
+                    }}
+                    className="px-1.5 py-0.5 rounded text-[10.5px] text-[var(--ink-secondary)] hover:bg-[var(--bg-surface)] hover:text-[var(--ink-primary)] inline-flex items-center gap-1"
+                    title="Fit viewport tightly to Pareto frontier points"
+                  >
+                    <Maximize2 className="w-3 h-3" />
+                    <span>Fit</span>
+                  </button>
+                  {viewport.isZoomed && (
+                    <button
+                      type="button"
+                      onClick={viewport.reset}
+                      className="px-1.5 py-0.5 rounded text-[10.5px] text-[var(--accent-blue)] hover:bg-[var(--bg-surface)] font-medium inline-flex items-center gap-1"
+                      title="Reset zoom to full domain"
+                    >
+                      <RotateCcw className="w-3 h-3" />
+                      <span>Reset</span>
+                    </button>
+                  )}
+                </div>
+                <span className="hidden lg:inline text-[10px] text-[var(--ink-muted)] ml-1">
+                  Drag box to zoom · Shift+drag pan · ⌘/Ctrl+scroll
+                </span>
+              </div>
+
+              <div className="flex items-center gap-3 text-[11px] font-mono-code">
+                {paretoCurves.map((c) => (
+                  <span key={c.hwId} className="inline-flex items-center gap-1.5">
+                    <i className="w-3 h-0.5 inline-block" style={{ background: c.color }} />
+                    <strong style={{ color: c.color }}>{c.hwId.toUpperCase()}</strong>
+                  </span>
+                ))}
+              </div>
+            </div>
+
+            {/* Loading Skeleton / All-Pruned Empty State / Clipped SVG */}
+            {!result && loading ? (
+              <div className="h-[340px] flex flex-col items-center justify-center gap-2 text-xs text-[var(--ink-muted)] bg-[var(--bg-subtle)]/40 rounded border border-dashed border-[var(--border-hairline)]">
+                <Loader2 className="w-5 h-5 animate-spin text-[var(--accent-blue)]" />
+                <span>Compiling deployment cells &amp; computing 2D Pareto frontier…</span>
+              </div>
+            ) : result && result.points.length === 0 ? (
+              <div
+                data-testid="pareto-all-pruned-empty"
+                className="h-[280px] flex flex-col items-center justify-center gap-2 text-center px-6 bg-[var(--bg-subtle)]/40 rounded border border-dashed border-[var(--border-strong)]"
+              >
+                <AlertTriangle className="w-5 h-5 text-[var(--accent-amber)]" />
+                <div className="text-[13px] font-semibold text-[var(--ink-primary)]">
+                  All {result.pruned.length} candidate deployment cells were pruned
+                </div>
+                <p className="text-[11.5px] text-[var(--ink-secondary)] max-w-md">
+                  None of the selected GPU counts/strategies fit this model under current HBM or divisibility constraints. Try enabling 8×/16× GPUs, switching KV cache to FP8, or inspecting the &ldquo;Why Pruned?&rdquo; ledger below.
+                </p>
+              </div>
+            ) : (
+              <svg
+                ref={viewport.svgRef}
+                viewBox={`0 0 ${PLOT_LAYOUT.width} ${PLOT_LAYOUT.height}`}
+                className={`w-full h-auto max-h-[430px] select-none touch-none ${
+                  viewport.mode === 'pan'
+                    ? viewport.isDragging
+                      ? 'cursor-grabbing'
+                      : 'cursor-grab'
+                    : 'cursor-crosshair'
+                }`}
+                {...viewport.handlers}
+              >
+                <defs>
+                  <clipPath id="pareto-plot-clip">
+                    <rect
+                      x={PLOT_LAYOUT.padL}
+                      y={PLOT_LAYOUT.padT}
+                      width={innerW}
+                      height={innerH}
+                    />
+                  </clipPath>
+                </defs>
+
+                {/* Gridlines & Ticks */}
+                {viewport.xTicks.map((val) => {
+                  const x = viewport.toSvgX(val);
+                  if (x < PLOT_LAYOUT.padL - 1 || x > PLOT_LAYOUT.padL + innerW + 1) return null;
+                  return (
+                    <g key={`px-${val}`}>
+                      <line
+                        x1={x}
+                        y1={PLOT_LAYOUT.padT}
+                        x2={x}
+                        y2={PLOT_LAYOUT.padT + innerH}
+                        stroke="var(--border-hairline)"
+                        strokeDasharray="2 2"
+                      />
+                      <text
+                        x={x}
+                        y={PLOT_LAYOUT.padT + innerH + 15}
+                        textAnchor="middle"
+                        fontSize="9.5"
+                        fill="var(--ink-muted)"
+                        className="font-mono-code"
+                      >
+                        {formatLogTick(val)}
+                      </text>
+                    </g>
+                  );
+                })}
+                {viewport.yTicks.map((val) => {
+                  const y = viewport.toSvgY(val);
+                  if (y < PLOT_LAYOUT.padT - 1 || y > PLOT_LAYOUT.padT + innerH + 1) return null;
+                  return (
+                    <g key={`py-${val}`}>
+                      <line
+                        x1={PLOT_LAYOUT.padL}
+                        y1={y}
+                        x2={PLOT_LAYOUT.padL + innerW}
+                        y2={y}
+                        stroke="var(--border-hairline)"
+                        strokeDasharray="2 2"
+                      />
+                      <text
+                        x={PLOT_LAYOUT.padL - 7}
+                        y={y + 3}
+                        textAnchor="end"
+                        fontSize="9.5"
+                        fill="var(--ink-muted)"
+                        className="font-mono-code"
+                      >
+                        {formatLogTick(val)}
+                      </text>
+                    </g>
+                  );
+                })}
+
+                {/* Clipped Plot Interior */}
+                <g clipPath="url(#pareto-plot-clip)">
+                  {/* SLA Shaded Feasible Region */}
+                  {slaMinX != null && (
+                    <g>
+                      <rect
+                        x={Math.max(PLOT_LAYOUT.padL, viewport.toSvgX(slaMinX))}
+                        y={PLOT_LAYOUT.padT}
+                        width={Math.max(
+                          0,
+                          PLOT_LAYOUT.padL +
+                            innerW -
+                            Math.max(PLOT_LAYOUT.padL, viewport.toSvgX(slaMinX))
+                        )}
+                        height={innerH}
+                        fill="#10b981"
+                        fillOpacity={0.07}
+                      />
+                      <line
+                        x1={viewport.toSvgX(slaMinX)}
+                        y1={PLOT_LAYOUT.padT}
+                        x2={viewport.toSvgX(slaMinX)}
+                        y2={PLOT_LAYOUT.padT + innerH}
+                        stroke="#059669"
+                        strokeWidth={1.5}
+                        strokeDasharray="4 3"
+                      />
+                      <text
+                        x={viewport.toSvgX(slaMinX) + 5}
+                        y={PLOT_LAYOUT.padT + 13}
+                        fontSize="9.5"
+                        fill="#047857"
+                        className="font-mono-code font-semibold"
+                      >
+                        SLA ≤ {maxLatencyMs}ms
+                      </text>
+                    </g>
+                  )}
+
+                  {/* Pareto Envelope Polylines */}
+                  {paretoCurves.map((curve) => (
+                    <polyline
+                      key={`curve-${curve.hwId}`}
+                      fill="none"
+                      stroke={curve.color}
+                      strokeWidth={2}
+                      strokeOpacity={0.85}
+                      points={curve.pts
+                        .map((p) => `${viewport.toSvgX(p.tok_s_per_user)},${viewport.toSvgY(p.tok_s_per_gpu)}`)
+                        .join(' ')}
+                    />
+                  ))}
+
+                  {/* Scatter Points */}
+                  {visiblePoints.map((pt) => {
+                    const hwIdx = selectedHws.indexOf(pt.hardware_id);
+                    const color = hwColor(pt.hardware_id, Math.max(0, hwIdx));
+                    const cx = viewport.toSvgX(pt.tok_s_per_user);
+                    const cy = viewport.toSvgY(pt.tok_s_per_gpu);
+                    return (
+                      <g
+                        key={pt.point_id}
+                        className="cursor-pointer"
+                        onMouseEnter={() => setHoveredPt(pt)}
+                        onMouseLeave={() => setHoveredPt((prev) => (prev?.point_id === pt.point_id ? null : prev))}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          if (viewport.consumeDidDrag()) return;
+                          setFocusedPt(pt);
+                          if (e.shiftKey) {
+                            onInspectPoint(pt, 'xray');
+                          }
+                        }}
+                      >
+                        {renderMarker(pt, cx, cy, color)}
+                      </g>
+                    );
+                  })}
+
+                  {/* Non-overlapping Inline Frontier Knee Labels */}
+                  {frontierLabels.map((lbl) => (
+                    <text
+                      key={`lbl-${lbl.id}`}
+                      x={lbl.x}
+                      y={lbl.y}
+                      textAnchor="middle"
+                      fontSize="8.5"
+                      fill={lbl.color}
+                      className="font-mono-code font-semibold pointer-events-none"
+                    >
+                      {lbl.text}
+                    </text>
+                  ))}
+
+                  {/* Marquee Zoom Selection Box */}
+                  {viewport.marquee && (
+                    <rect
+                      x={viewport.marquee.x}
+                      y={viewport.marquee.y}
+                      width={viewport.marquee.width}
+                      height={viewport.marquee.height}
+                      fill="var(--accent-blue)"
+                      fillOpacity={0.12}
+                      stroke="var(--accent-blue)"
+                      strokeWidth={1.2}
+                      strokeDasharray="3 2"
+                    />
+                  )}
+                </g>
+
+                {/* Axes Frame */}
+                <line
+                  x1={PLOT_LAYOUT.padL}
+                  y1={PLOT_LAYOUT.padT + innerH}
+                  x2={PLOT_LAYOUT.padL + innerW}
+                  y2={PLOT_LAYOUT.padT + innerH}
+                  stroke="var(--border-strong)"
                 />
                 <line
-                  x1={logX(slaMinX)}
-                  y1={padT}
-                  x2={logX(slaMinX)}
-                  y2={padT + innerH}
-                  stroke="#059669"
-                  strokeWidth={1.5}
-                  strokeDasharray="4 3"
+                  x1={PLOT_LAYOUT.padL}
+                  y1={PLOT_LAYOUT.padT}
+                  x2={PLOT_LAYOUT.padL}
+                  y2={PLOT_LAYOUT.padT + innerH}
+                  stroke="var(--border-strong)"
                 />
+
+                {/* Axis Titles */}
                 <text
-                  x={logX(slaMinX) + 4}
-                  y={padT + 12}
-                  fontSize="9.5"
-                  fill="#047857"
-                  className="font-mono-code font-semibold"
+                  x={PLOT_LAYOUT.padL + innerW / 2}
+                  y={PLOT_LAYOUT.height - 6}
+                  textAnchor="middle"
+                  fontSize="10.5"
+                  fill="var(--ink-secondary)"
                 >
-                  SLA ≤ {maxLatencyMs}ms
+                  Interactivity — tok/s per user (higher is faster)
                 </text>
-              </g>
+                <text
+                  x={14}
+                  y={PLOT_LAYOUT.padT + innerH / 2}
+                  textAnchor="middle"
+                  fontSize="10.5"
+                  fill="var(--ink-secondary)"
+                  transform={`rotate(-90, 14, ${PLOT_LAYOUT.padT + innerH / 2})`}
+                >
+                  Throughput — tok/s per GPU (higher is cheaper)
+                </text>
+              </svg>
             )}
 
-            {/* Gridlines */}
-            {xTicks.map((val) => {
-              const x = logX(val);
-              return (
-                <g key={`px-${val}`}>
-                  <line x1={x} y1={padT} x2={x} y2={padT + innerH} stroke="var(--border-hairline)" strokeDasharray="2 2" />
-                  <text x={x} y={padT + innerH + 15} textAnchor="middle" fontSize="9.5" fill="var(--ink-muted)" className="font-mono-code">
-                    {val >= 1000 ? `${(val / 1000).toFixed(0)}K` : String(val)}
-                  </text>
-                </g>
-              );
-            })}
-            {yTicks.map((val) => {
-              const y = logY(val);
-              return (
-                <g key={`py-${val}`}>
-                  <line x1={padL} y1={y} x2={padL + innerW} y2={y} stroke="var(--border-hairline)" strokeDasharray="2 2" />
-                  <text x={padL - 7} y={y + 3} textAnchor="end" fontSize="9.5" fill="var(--ink-muted)" className="font-mono-code">
-                    {val >= 1000 ? `${(val / 1000).toFixed(val % 1000 === 0 ? 0 : 1)}K` : String(val)}
-                  </text>
-                </g>
-              );
-            })}
-
-            {/* Axes */}
-            <line x1={padL} y1={padT + innerH} x2={padL + innerW} y2={padT + innerH} stroke="var(--border-strong)" />
-            <line x1={padL} y1={padT} x2={padL} y2={padT + innerH} stroke="var(--border-strong)" />
-
-            {/* Pareto Envelope Polylines */}
-            {paretoCurves.map((curve) => (
-              <polyline
-                key={`curve-${curve.hwId}`}
-                fill="none"
-                stroke={curve.color}
-                strokeWidth={2}
-                strokeOpacity={0.85}
-                points={curve.pts.map((p) => `${logX(p.tok_s_per_user)},${logY(p.tok_s_per_gpu)}`).join(' ')}
-              />
-            ))}
-
-            {/* Points */}
-            {visiblePoints.map((pt) => {
-              const hwIdx = selectedHws.indexOf(pt.hardware_id);
-              const color = hwColor(pt.hardware_id, Math.max(0, hwIdx));
-              const cx = logX(pt.tok_s_per_user);
-              const cy = logY(pt.tok_s_per_gpu);
-              return (
-                <g
-                  key={pt.point_id}
-                  className="cursor-pointer"
-                  onMouseEnter={() => setHoveredPt(pt)}
-                  onMouseLeave={() => setHoveredPt(null)}
-                  onClick={(e) => {
-                    setFocusedPt(pt);
-                    if (e.shiftKey) {
-                      onInspectPoint(pt, 'xray');
-                    }
-                  }}
-                >
-                  {renderMarker(pt, cx, cy, color)}
-                </g>
-              );
-            })}
-
-            {/* Axis Labels */}
-            <text x={padL + innerW / 2} y={plotH - 6} textAnchor="middle" fontSize="10.5" fill="var(--ink-secondary)">
-              Interactivity — tok/s per user (higher is faster)
-            </text>
-            <text
-              x={14}
-              y={padT + innerH / 2}
-              textAnchor="middle"
-              fontSize="10.5"
-              fill="var(--ink-secondary)"
-              transform={`rotate(-90, 14, ${padT + innerH / 2})`}
-            >
-              Throughput — tok/s per GPU (higher is cheaper)
-            </text>
-          </svg>
-
-          {/* Hover / Focused Point Action Strip */}
-          {(() => {
-            const active = hoveredPt ?? focusedPt;
-            if (!active) {
-              return (
-                <div className="mt-2 px-3 py-1.5 rounded bg-[var(--bg-subtle)] text-[11px] text-[var(--ink-muted)]">
-                  Click any Pareto dot to inspect it in the Perf Profiler (or Shift+Click to jump straight into X-Ray).
-                </div>
-              );
-            }
-            const bc = boundColor(active.dominant_bound);
-            return (
-              <div className="mt-2 px-3 py-2 rounded bg-[var(--bg-subtle)] border border-[var(--border-hairline)] flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono-code">
-                <div className="flex flex-wrap items-center gap-2">
-                  <strong className="text-[var(--ink-primary)]">{active.hardware_id.toUpperCase()}</strong>
-                  <span className="px-1.5 py-0.5 rounded bg-[var(--bg-surface)] border border-[var(--border-hairline)] text-[var(--ink-primary)]">
-                    {active.strategy_label} ({active.total_gpus} GPU)
+            {/* DECOUPLED Hover Preview Readout (never alters Focused Action Bar!) */}
+            <div className="min-h-[26px] px-2.5 py-1 rounded bg-[var(--bg-subtle)]/70 border border-[var(--border-hairline)]/60 flex flex-wrap items-center justify-between gap-2 text-[10.5px] font-mono-code">
+              {hoveredPt ? (
+                <div className="flex flex-wrap items-center gap-2 text-[var(--ink-secondary)]">
+                  <span className="text-[9.5px] uppercase tracking-wider font-sans font-semibold text-[var(--ink-muted)]">
+                    Hover
                   </span>
-                  <span>B={active.batch_size}</span>
+                  <strong className="text-[var(--ink-primary)]">{hoveredPt.hardware_id.toUpperCase()}</strong>
                   <span>
-                    {active.tpot_ms != null
-                      ? `TPOT ${active.tpot_ms.toFixed(2)}ms`
-                      : `TTFT ${(active.ttft_ms ?? active.t_step_ms).toFixed(1)}ms`}
+                    {hoveredPt.strategy_label} ({hoveredPt.total_gpus}G) · B={hoveredPt.batch_size}
                   </span>
-                  <span className="text-[var(--ink-primary)] font-semibold">{active.tok_s_per_user.toFixed(1)} tok/s/u</span>
-                  <span className="text-[var(--ink-primary)] font-semibold">{active.tok_s_per_gpu.toFixed(0)} tok/s/GPU</span>
-                  <span>HBM {active.memory_utilization_pct.toFixed(0)}%</span>
-                  <span>Comm {active.comm_share_pct.toFixed(0)}%</span>
-                  <span className="px-1.5 py-0.2 rounded text-[9.5px] uppercase font-semibold" style={{ background: bc.bg, color: bc.text }}>
-                    {active.dominant_bound}
+                  <span>
+                    {hoveredPt.tpot_ms != null
+                      ? `TPOT ${hoveredPt.tpot_ms.toFixed(2)}ms`
+                      : `TTFT ${(hoveredPt.ttft_ms ?? hoveredPt.t_step_ms).toFixed(1)}ms`}
                   </span>
+                  <span className="text-[var(--ink-primary)] font-semibold">
+                    {hoveredPt.tok_s_per_user.toFixed(1)} tok/s/u
+                  </span>
+                  <span className="text-[var(--ink-primary)] font-semibold">
+                    {hoveredPt.tok_s_per_gpu.toFixed(0)} tok/s/GPU
+                  </span>
+                  <span>HBM {hoveredPt.memory_utilization_pct.toFixed(0)}%</span>
+                  <span>Comm {hoveredPt.comm_share_pct.toFixed(0)}%</span>
                 </div>
-                {focusedPt && (
+              ) : (
+                <span className="font-sans text-[var(--ink-muted)]">
+                  Hover any point to preview metrics · Click to lock focus for Pin / Profile (Shift+Click jumps to X-Ray).
+                </span>
+              )}
+            </div>
+
+            {/* DECOUPLED Focused Point Action Bar — buttons ALWAYS target focusedPt */}
+            {focusedPt && (() => {
+              const bc = boundColor(focusedPt.dominant_bound);
+              const isPinned = pinnedKeys.has(pinCompositeKey(focusedPt));
+              return (
+                <div
+                  data-testid="pareto-focused-bar"
+                  className="px-3 py-2 rounded-md bg-[var(--accent-blue-soft)]/75 border border-[var(--accent-blue)]/30 flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono-code"
+                >
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-[9.5px] uppercase tracking-wider font-sans font-semibold px-1.5 py-0.5 rounded bg-[var(--accent-blue)] text-white">
+                      Selected
+                    </span>
+                    <strong className="text-[var(--ink-primary)]">{focusedPt.hardware_id.toUpperCase()}</strong>
+                    <span className="px-1.5 py-0.5 rounded bg-[var(--bg-surface)] border border-[var(--border-hairline)] text-[var(--ink-primary)]">
+                      {focusedPt.strategy_label} ({focusedPt.total_gpus} GPU)
+                    </span>
+                    <span>B={focusedPt.batch_size}</span>
+                    <span>
+                      {focusedPt.tpot_ms != null
+                        ? `TPOT ${focusedPt.tpot_ms.toFixed(2)}ms`
+                        : `TTFT ${(focusedPt.ttft_ms ?? focusedPt.t_step_ms).toFixed(1)}ms`}
+                    </span>
+                    <span className="text-[var(--ink-primary)] font-semibold">
+                      {focusedPt.tok_s_per_user.toFixed(1)} tok/s/u
+                    </span>
+                    <span className="text-[var(--ink-primary)] font-semibold">
+                      {focusedPt.tok_s_per_gpu.toFixed(0)} tok/s/GPU
+                    </span>
+                    <span>HBM {focusedPt.memory_utilization_pct.toFixed(0)}%</span>
+                    <span
+                      className="px-1.5 py-[1px] rounded text-[9.5px] uppercase font-semibold"
+                      style={{ background: bc.bg, color: bc.text }}
+                    >
+                      {focusedPt.dominant_bound}
+                    </span>
+                  </div>
                   <div className="flex items-center gap-1.5 font-sans">
                     <button
                       type="button"
-                      onClick={() => handlePinPoint(focusedPt)}
-                      className="h-6 px-2 rounded border border-[var(--border-strong)] bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)] text-[11px] inline-flex items-center gap-1"
+                      onClick={() => onTogglePin(focusedPt)}
+                      className="h-7 px-2.5 rounded border border-[var(--border-strong)] bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)] text-[11px] font-medium inline-flex items-center gap-1"
                     >
                       <Pin className="w-3 h-3" />
-                      <span>{pinnedPts.some((p) => p.point_id === focusedPt.point_id) ? 'Unpin' : 'Pin'}</span>
+                      <span>{isPinned ? 'Unpin' : 'Pin'}</span>
                     </button>
                     <button
                       type="button"
                       onClick={() => onInspectPoint(focusedPt, 'perf')}
-                      className="h-6 px-2.5 rounded bg-[var(--accent)] text-[var(--accent-fg)] text-[11px] font-medium inline-flex items-center gap-1"
+                      className="h-7 px-2.5 rounded bg-[var(--accent)] text-[var(--accent-fg)] text-[11px] font-medium inline-flex items-center gap-1 hover:opacity-90"
                     >
                       <Activity className="w-3 h-3" />
-                      <span>Inspect in Profiler</span>
+                      <span>Profile in Tab 2 →</span>
                     </button>
                   </div>
-                )}
-              </div>
-            );
-          })()}
-        </div>
+                </div>
+              );
+            })()}
+          </div>
+        ) : (
+          /* Frontier Table View */
+          <div className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] overflow-hidden">
+            <div className="px-3 py-2 border-b border-[var(--border-hairline)] bg-[var(--bg-chrome)] flex items-center justify-between gap-2 text-[11px]">
+              <span className="font-semibold text-[var(--ink-primary)]">
+                {showDominated ? 'All Feasible Configurations' : 'Pareto Frontier Configurations'} ({tableRows.length})
+              </span>
+              <select
+                aria-label="Sort frontier table"
+                value={tableSort}
+                onChange={(e) => setTableSort(e.target.value as 'user' | 'gpu' | 'lat' | 'hbm')}
+                className="h-6 px-1.5 rounded border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[11px] text-[var(--ink-secondary)]"
+              >
+                <option value="user">Sort: Interactivity (tok/s/u)</option>
+                <option value="gpu">Sort: Throughput (tok/s/GPU)</option>
+                <option value="lat">Sort: Lowest Latency</option>
+                <option value="hbm">Sort: HBM Utilization</option>
+              </select>
+            </div>
+            <div className="overflow-x-auto max-h-[420px]">
+              <table className="w-full text-left border-collapse text-[11.5px]">
+                <thead className="sticky top-0 bg-[var(--bg-chrome)] text-[10px] uppercase tracking-wider text-[var(--ink-muted)] border-b border-[var(--border-hairline)]">
+                  <tr>
+                    <th className="py-1.5 px-2.5">HW</th>
+                    <th className="py-1.5 px-2">Strategy</th>
+                    <th className="py-1.5 px-2 text-right">GPUs</th>
+                    <th className="py-1.5 px-2 text-right">B</th>
+                    <th className="py-1.5 px-2 text-right">{phase === 'decode' ? 'TPOT' : 'TTFT'}</th>
+                    <th className="py-1.5 px-2 text-right">tok/s/u</th>
+                    <th className="py-1.5 px-2 text-right">tok/s/GPU</th>
+                    <th className="py-1.5 px-2 text-right">HBM</th>
+                    <th className="py-1.5 px-2 text-right">Comm</th>
+                    <th className="py-1.5 px-2">Bound</th>
+                    <th className="py-1.5 px-2 text-right">Actions</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[var(--border-hairline)] font-mono-code">
+                  {tableRows.map((pt) => {
+                    const bc = boundColor(pt.dominant_bound);
+                    const isPinned = pinnedKeys.has(pinCompositeKey(pt));
+                    const isSel = focusedPt?.point_id === pt.point_id;
+                    return (
+                      <tr
+                        key={pt.point_id}
+                        onClick={() => setFocusedPt(pt)}
+                        className={`cursor-pointer ${
+                          isSel ? 'bg-[var(--accent-blue-soft)]' : 'hover:bg-[var(--bg-hover)]'
+                        }`}
+                      >
+                        <td className="py-1.5 px-2.5 font-semibold text-[var(--ink-primary)]">
+                          {pt.hardware_id.toUpperCase()}
+                          {pt.is_pareto && (
+                            <span className="ml-1.5 text-[9px] px-1 py-[1px] rounded bg-[var(--fam-linear-fill)] text-[var(--accent-teal)] font-sans">
+                              Pareto
+                            </span>
+                          )}
+                        </td>
+                        <td className="py-1.5 px-2">{pt.strategy_label}</td>
+                        <td className="py-1.5 px-2 text-right">{pt.total_gpus}</td>
+                        <td className="py-1.5 px-2 text-right">{pt.batch_size}</td>
+                        <td className="py-1.5 px-2 text-right">
+                          {(pt.tpot_ms ?? pt.ttft_ms ?? pt.t_step_ms).toFixed(2)}ms
+                        </td>
+                        <td className="py-1.5 px-2 text-right font-semibold text-[var(--ink-primary)]">
+                          {pt.tok_s_per_user.toFixed(1)}
+                        </td>
+                        <td className="py-1.5 px-2 text-right font-semibold text-[var(--ink-primary)]">
+                          {pt.tok_s_per_gpu.toFixed(0)}
+                        </td>
+                        <td className="py-1.5 px-2 text-right">{pt.memory_utilization_pct.toFixed(0)}%</td>
+                        <td className="py-1.5 px-2 text-right">{pt.comm_share_pct.toFixed(0)}%</td>
+                        <td className="py-1.5 px-2">
+                          <span
+                            className="px-1.5 py-[1px] rounded text-[9.5px] font-semibold uppercase"
+                            style={{ background: bc.bg, color: bc.text }}
+                          >
+                            {pt.dominant_bound}
+                          </span>
+                        </td>
+                        <td className="py-1.5 px-2 text-right whitespace-nowrap font-sans">
+                          <div className="inline-flex items-center gap-1">
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onTogglePin(pt);
+                              }}
+                              className={`px-1.5 py-0.5 rounded border text-[10.5px] ${
+                                isPinned
+                                  ? 'bg-[var(--accent)] text-[var(--accent-fg)] border-[var(--accent)]'
+                                  : 'bg-[var(--bg-surface)] border-[var(--border-hairline)] hover:border-[var(--border-strong)]'
+                              }`}
+                            >
+                              {isPinned ? 'Pinned' : 'Pin'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onInspectPoint(pt, 'perf');
+                              }}
+                              className="px-2 py-0.5 rounded bg-[var(--accent)] text-[var(--accent-fg)] text-[10.5px] font-medium"
+                            >
+                              Profile →
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
 
-        {/* Pinned Side-by-Side Compare Tray */}
+        {/* Pinned Side-by-Side Compare Tray (persisted across tab switches & reloads) */}
         {pinnedPts.length > 0 && (
           <div className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-3 space-y-2">
             <div className="flex items-center justify-between text-[11.5px]">
-              <span className="font-semibold text-[var(--ink-primary)]">
-                Pinned Comparison ({pinnedPts.length}/4)
+              <span className="font-semibold text-[var(--ink-primary)] flex items-center gap-1.5">
+                <Pin className="w-3.5 h-3.5 text-[var(--accent-blue)]" />
+                <span>Pinned Comparison ({pinnedPts.length}/4) — synced with Profiler switcher</span>
               </span>
               <button
                 type="button"
-                onClick={() => setPinnedPts([])}
+                onClick={onClearPins}
                 className="text-[11px] text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
               >
                 Clear pins
               </button>
             </div>
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2">
-              {pinnedPts.map((pt) => (
-                <div
-                  key={pt.point_id}
-                  className="rounded border border-[var(--border-hairline)] bg-[var(--bg-chrome)] p-2.5 text-[11px] font-mono-code space-y-1 relative"
-                >
-                  <button
-                    type="button"
-                    onClick={() => handlePinPoint(pt)}
-                    className="absolute top-1.5 right-1.5 p-0.5 text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
-                    title="Unpin"
+              {pinnedPts.map((pt) => {
+                const key = pinCompositeKey(pt);
+                return (
+                  <div
+                    key={key}
+                    className="rounded border border-[var(--border-hairline)] bg-[var(--bg-chrome)] p-2.5 text-[11px] font-mono-code space-y-1 relative"
                   >
-                    <X className="w-3 h-3" />
-                  </button>
-                  <div className="font-sans font-semibold text-[var(--ink-primary)]">
-                    {pt.hardware_id.toUpperCase()} · {pt.strategy_label}
+                    <button
+                      type="button"
+                      onClick={() => onTogglePin(pt)}
+                      className="absolute top-1.5 right-1.5 p-0.5 text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
+                      title="Unpin"
+                      aria-label="Unpin configuration"
+                    >
+                      <X className="w-3 h-3" />
+                    </button>
+                    <div className="font-sans font-semibold text-[var(--ink-primary)] pr-5">
+                      {pt.hardware_id.toUpperCase()} · {pt.strategy_label}
+                    </div>
+                    <div className="text-[10px] text-[var(--ink-secondary)] flex flex-wrap items-center gap-1">
+                      <span>
+                        {pt.total_gpus}G · B={pt.batch_size} ·{' '}
+                        {pt.phase === 'decode' ? `KV=${pt.kv_len}` : `S=${pt.seq_len}`}
+                      </span>
+                      <span className="px-1 rounded bg-[var(--bg-surface)] border border-[var(--border-hairline)] uppercase">
+                        {pt.engine}
+                      </span>
+                      {pt.kv_dtype && (
+                        <span className="px-1 rounded bg-[var(--bg-surface)] border border-[var(--border-hairline)]">
+                          {pt.kv_dtype}
+                        </span>
+                      )}
+                    </div>
+                    <div className="pt-1 border-t border-[var(--border-hairline)] space-y-0.5 text-[10.5px]">
+                      <div>
+                        {pt.phase === 'decode' ? 'TPOT' : 'TTFT'}:{' '}
+                        <strong>{(pt.tpot_ms ?? pt.ttft_ms ?? pt.t_step_ms).toFixed(2)} ms</strong>
+                      </div>
+                      <div>
+                        User: <strong>{pt.tok_s_per_user.toFixed(1)} tok/s</strong>
+                      </div>
+                      <div>
+                        GPU: <strong>{pt.tok_s_per_gpu.toFixed(0)} tok/s</strong>
+                      </div>
+                      <div>
+                        HBM: {pt.memory_utilization_pct.toFixed(0)}% · Comm: {pt.comm_share_pct.toFixed(0)}%
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => onInspectPoint(pt, 'perf')}
+                      className="w-full mt-1 h-6 rounded border border-[var(--border-strong)] bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)] font-sans text-[10.5px] font-medium"
+                    >
+                      Open in Profiler →
+                    </button>
                   </div>
-                  <div className="text-[10.5px] text-[var(--ink-secondary)]">
-                    {pt.total_gpus} GPU · B={pt.batch_size} · KV={pt.kv_len}
-                  </div>
-                  <div className="pt-1 border-t border-[var(--border-hairline)] space-y-0.5 text-[10.5px]">
-                    <div>Lat: <strong>{(pt.tpot_ms ?? pt.ttft_ms ?? pt.t_step_ms).toFixed(2)} ms</strong></div>
-                    <div>User: <strong>{pt.tok_s_per_user.toFixed(1)} tok/s</strong></div>
-                    <div>GPU: <strong>{pt.tok_s_per_gpu.toFixed(0)} tok/s</strong></div>
-                    <div>HBM: {pt.memory_utilization_pct.toFixed(0)}% · Comm: {pt.comm_share_pct.toFixed(0)}%</div>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => onInspectPoint(pt, 'perf')}
-                    className="w-full mt-1 h-6 rounded border border-[var(--border-strong)] bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)] font-sans text-[10.5px] font-medium"
-                  >
-                    Open in Profiler →
-                  </button>
-                </div>
-              ))}
+                );
+              })}
             </div>
           </div>
         )}
 
-        {/* Collapsible "Why Pruned?" Refusal Ledger */}
+        {/* Collapsible "Why Pruned?" Refusal Ledger (Grouped by refusal.code with counts) */}
         {result && result.pruned.length > 0 && (
           <div className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] overflow-hidden">
-            <button
-              type="button"
-              onClick={() => setShowPruned((v) => !v)}
-              className="w-full px-3 py-2 bg-[var(--bg-chrome)] flex items-center justify-between text-[11.5px] font-medium text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]"
-            >
-              <span className="inline-flex items-center gap-1.5">
+            <div className="px-3 py-2 bg-[var(--bg-chrome)] flex flex-wrap items-center justify-between gap-2">
+              <button
+                type="button"
+                onClick={() => setShowPruned((v) => !v)}
+                className="inline-flex items-center gap-1.5 text-[11.5px] font-medium text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]"
+              >
                 {showPruned ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
                 <AlertTriangle className="w-3.5 h-3.5 text-[var(--accent-amber)]" />
                 <span>Why Pruned? ({result.pruned.length} infeasible deployment cells)</span>
-              </span>
-            </button>
+              </button>
+              <div className="flex flex-wrap items-center gap-1 font-mono-code text-[10px]">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPrunedCodeFilter('all');
+                    setShowPruned(true);
+                  }}
+                  className={`px-1.5 py-0.5 rounded border ${
+                    prunedCodeFilter === 'all'
+                      ? 'bg-[var(--bg-surface)] border-[var(--border-strong)] text-[var(--ink-primary)] font-semibold'
+                      : 'border-transparent text-[var(--ink-muted)] hover:text-[var(--ink-primary)]'
+                  }`}
+                >
+                  all ({result.pruned.length})
+                </button>
+                {prunedGroups.map(([code, items]) => (
+                  <button
+                    key={code}
+                    type="button"
+                    onClick={() => {
+                      setPrunedCodeFilter(code);
+                      setShowPruned(true);
+                    }}
+                    className={`px-1.5 py-0.5 rounded border ${
+                      prunedCodeFilter === code
+                        ? 'bg-[#fef2f2] border-[#fca5a5] text-[#991b1b] font-semibold'
+                        : 'bg-[var(--bg-surface)] border-[var(--border-hairline)] text-[#991b1b]/80 hover:border-[#fca5a5]'
+                    }`}
+                  >
+                    {code} ({items.length})
+                  </button>
+                ))}
+              </div>
+            </div>
             {showPruned && (
-              <div className="divide-y divide-[var(--border-hairline)] max-h-[200px] overflow-y-auto text-[11px] font-mono-code">
-                {result.pruned.map((pr, i) => (
-                  <div key={`${pr.hardware_id}-${pr.strategy_label}-${i}`} className="px-3 py-1.5 flex items-center justify-between gap-3">
+              <div className="divide-y divide-[var(--border-hairline)] max-h-[220px] overflow-y-auto text-[11px] font-mono-code">
+                {filteredPruned.map((pr, i) => (
+                  <div
+                    key={`${pr.hardware_id}-${pr.strategy_label}-${i}`}
+                    className="px-3 py-1.5 flex items-center justify-between gap-3"
+                  >
                     <span className="text-[var(--ink-primary)] shrink-0">
                       {pr.hardware_id.toUpperCase()} · {pr.strategy_label} ({pr.total_gpus} GPU)
                     </span>
                     <span className="px-1.5 py-0.2 rounded bg-[#fef2f2] text-[#991b1b] text-[10px] shrink-0">
                       {pr.refusal.code}
                     </span>
-                    <span className="font-sans text-[var(--ink-muted)] truncate flex-1">{pr.refusal.message}</span>
+                    <span className="font-sans text-[var(--ink-muted)] truncate flex-1" title={pr.refusal.message}>
+                      {pr.refusal.message}
+                    </span>
                   </div>
                 ))}
               </div>

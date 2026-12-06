@@ -35,6 +35,7 @@ from .perf import (
     SweepSpec,
     WorkloadPoint,
     compile_cell,
+    compute_fusion_delta,
     evaluate_cell,
     lift_model_ir,
     list_engines,
@@ -244,13 +245,39 @@ def create_app(
                 parallel=req.parallel,
                 keep_eager_program=req.include_fusion_delta,
             )
-            return evaluate_cell(
+            res = evaluate_cell(
                 cell,
                 req.hardware_id,
                 req.workload,
                 cost_model=req.cost_model,
                 include_fusion_delta=req.include_fusion_delta,
             )
+            if (
+                req.include_fusion_delta
+                and req.engine == "eager"
+                and res.refusal is None
+                and res.fusion_delta is None
+            ):
+                vllm_cell = compile_cell(
+                    prog,
+                    phase=req.workload.phase,
+                    engine="vllm",
+                    parallel=req.parallel,
+                    keep_eager_program=False,
+                )
+                if vllm_cell.refusal is None:
+                    vllm_res = evaluate_cell(
+                        vllm_cell,
+                        req.hardware_id,
+                        req.workload,
+                        cost_model=req.cost_model,
+                        include_fusion_delta=False,
+                    )
+                    if vllm_res.refusal is None:
+                        res = res.model_copy(
+                            update={"fusion_delta": compute_fusion_delta(res, vllm_res)}
+                        )
+            return res
         except (KeyError, ValueError, TypeError) as exc:
             raise HTTPException(status_code=400, detail=str(exc))
 

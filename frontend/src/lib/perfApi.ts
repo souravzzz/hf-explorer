@@ -19,6 +19,7 @@ export async function fetchPerfMetadata(): Promise<PerfMetaResponse> {
 export async function evaluatePerf(params: {
   target: string;
   revision?: string;
+  fetchSafetensors?: boolean;
   hardwareId: string;
   engine: string;
   parallel: ParallelConfig;
@@ -33,7 +34,7 @@ export async function evaluatePerf(params: {
     body: JSON.stringify({
       target: params.target,
       revision: params.revision || 'main',
-      fetch_safetensors_meta: true,
+      fetch_safetensors_meta: params.fetchSafetensors ?? true,
       hardware_id: params.hardwareId,
       engine: params.engine,
       parallel: params.parallel,
@@ -51,17 +52,20 @@ export async function evaluatePerf(params: {
 export async function runPerfSweep(params: {
   target: string;
   revision?: string;
+  fetchSafetensors?: boolean;
+  bypassCache?: boolean;
   spec: SweepSpec;
   signal?: AbortSignal;
 }): Promise<SweepResult> {
-  const res = await fetch('/api/perf/sweep', {
+  const url = params.bypassCache ? '/api/perf/sweep?bypass_cache=true' : '/api/perf/sweep';
+  const res = await fetch(url, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     signal: params.signal,
     body: JSON.stringify({
       target: params.target,
       revision: params.revision || 'main',
-      fetch_safetensors_meta: true,
+      fetch_safetensors_meta: params.fetchSafetensors ?? true,
       spec: params.spec,
     }),
   });
@@ -95,6 +99,8 @@ export function buildPerfCliCommand(params: {
   }
   if (workload.kv_dtype) parts.push(`--kv-dtype ${workload.kv_dtype}`);
   if (parallel.tp_attn > 1) parts.push(`--tp ${parallel.tp_attn}`);
+  const defaultTpMoe = parallel.ep > 1 ? 1 : parallel.tp_attn;
+  if (parallel.tp_moe !== defaultTpMoe) parts.push(`--tp-moe ${parallel.tp_moe}`);
   if (parallel.ep > 1) parts.push(`--ep ${parallel.ep}`);
   if (parallel.dp_attn > 1) parts.push(`--dp-attn ${parallel.dp_attn}`);
   if (parallel.pp > 1) parts.push(`--pp ${parallel.pp}`);
@@ -202,12 +208,32 @@ export function boundColor(bound: string): { bg: string; text: string; hex: stri
   }
 }
 
+export function parallelTotalGpus(p: ParallelConfig): number {
+  const perStage = Math.max(
+    p.tp_attn * p.dp_attn,
+    p.tp_ffn * p.dp_attn,
+    p.tp_moe * p.ep
+  );
+  return Math.max(1, p.pp * perStage * (p.dp_replicas || 1));
+}
+
 export function formatParallelShort(p: ParallelConfig): string {
   const parts: string[] = [];
   if (p.pp > 1) parts.push(`PP${p.pp}`);
+  if ((p.dp_replicas || 1) > 1) parts.push(`DP${p.dp_replicas}`);
   if (p.dp_attn > 1) parts.push(`ADP${p.dp_attn}`);
-  if (p.tp_attn > 1) parts.push(`TP${p.tp_attn}`);
+  if (p.tp_attn > 1 || p.tp_ffn > 1 || p.tp_moe > 1) {
+    if (p.tp_attn === p.tp_ffn && (p.tp_moe === 1 || p.tp_moe === p.tp_attn)) {
+      parts.push(`TP${p.tp_attn}`);
+    } else {
+      parts.push(`TP(${p.tp_attn}/${p.tp_ffn}/${p.tp_moe})`);
+    }
+  }
   if (p.ep > 1) parts.push(`EP${p.ep}`);
   if (p.sequence_parallel) parts.push('SP');
   return parts.length ? parts.join('·') : '1x';
+}
+
+export function pinCompositeKey(pt: SweepPoint): string {
+  return `${pt.point_id}|${pt.phase}|${pt.engine}|${pt.kv_dtype ?? 'auto'}`;
 }

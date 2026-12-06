@@ -378,7 +378,7 @@ export const ModelCatalog: React.FC<ModelCatalogProps> = ({
                       : 'font-display font-semibold text-xl tracking-tight text-[var(--ink-primary)]'
                   }
                 >
-                  {isModal ? 'Switch or Import Hugging Face Model' : 'Architecture X-Ray Catalog'}
+                  {isModal ? 'Switch or Import Hugging Face Model' : 'LLM Performance & Architecture X-Ray Workbench'}
                 </h1>
                 {transformersVersion && (
                   <span className="font-mono-code text-[10.5px] px-1.5 py-0.5 rounded bg-[var(--bg-subtle)] text-[var(--ink-muted)] border border-[var(--border-hairline)]">
@@ -389,7 +389,7 @@ export const ModelCatalog: React.FC<ModelCatalogProps> = ({
               <p className="text-xs text-[var(--ink-muted)] mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5">
                 <span className="inline-flex items-center gap-1">
                   <ShieldCheck className="w-3.5 h-3.5 text-[var(--accent-teal)]" />
-                  Zero weight downloads — reads config.json, modeling_*.py, and safetensors headers on meta device.
+                  Zero weight downloads — explore 2D Pareto sweeps, SoL Roofline bottlenecks, and verified Architecture X-Ray from config &amp; safetensors headers.
                 </span>
               </p>
             </div>

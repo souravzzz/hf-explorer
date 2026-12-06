@@ -46,6 +46,7 @@ interface DiagramCanvasProps {
   ir: ModelIR;
   expandedIds: Set<string>;
   selectedNodeId: string | null;
+  secondaryHighlightedNodeIds?: Set<string>;
   selectedEdge: GraphEdge | null;
   focusOrigin: 'diagram' | 'code' | null;
   rawOps: boolean;
@@ -59,10 +60,7 @@ interface DiagramCanvasProps {
   onJumpToNode: (nodeId: string) => void;
   onToggleExpand: (nodeId: string) => void;
   onCollapseContainer: (nodeId: string) => void;
-  onToggleInspectorOpen: () => void;
   onOpenInspectorTab: (tab: InspectorTab) => void;
-  onToggleInspectorTab: (tab: InspectorTab) => void;
-  onFlipInspectorTab: () => void;
   onExpandAll: () => void;
   onCollapseAll: () => void;
 }
@@ -129,6 +127,7 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
   ir,
   expandedIds,
   selectedNodeId,
+  secondaryHighlightedNodeIds,
   selectedEdge,
   focusOrigin,
   rawOps,
@@ -142,10 +141,7 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
   onJumpToNode,
   onToggleExpand,
   onCollapseContainer,
-  onToggleInspectorOpen,
   onOpenInspectorTab,
-  onToggleInspectorTab,
-  onFlipInspectorTab,
   onExpandAll,
   onCollapseAll,
 }) => {
@@ -493,26 +489,6 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
         setShowShortcutsPopover((v) => !v);
         return;
       }
-      if (k === 'i' || k === 'I') {
-        e.preventDefault();
-        onToggleInspectorTab('details');
-        return;
-      }
-      if (k === 'c' || k === 'C') {
-        e.preventDefault();
-        onToggleInspectorTab('code');
-        return;
-      }
-      if (k === ']') {
-        e.preventDefault();
-        onToggleInspectorOpen();
-        return;
-      }
-      if (k === '[') {
-        e.preventDefault();
-        onFlipInspectorTab();
-        return;
-      }
       if (k === 'Escape') {
         if (searchOpen) {
           setSearchOpen(false);
@@ -606,9 +582,6 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
     onSelectNode,
     onSelectEdge,
     onCollapseContainer,
-    onToggleInspectorOpen,
-    onToggleInspectorTab,
-    onFlipInspectorTab,
     triggerToggleExpand,
     centerNodeInView,
     stepZoomIn,
@@ -649,27 +622,35 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
     for (const n of ir.nodes) parentOf.set(n.id, n.parent_id ?? null);
 
     const acc = new Map<string, { timeS: number; byBound: Record<string, number> }>();
-    const addTo = (nid: string, tS: number, bound: string) => {
-      let cur: string | null | undefined = nid;
-      while (cur) {
-        let entry = acc.get(cur);
-        if (!entry) {
-          entry = { timeS: 0, byBound: {} };
-          acc.set(cur, entry);
-        }
-        entry.timeS += tS;
-        entry.byBound[bound] = (entry.byBound[bound] || 0) + tS;
-        cur = parentOf.get(cur);
+    const bump = (nid: string, tS: number, bound: string) => {
+      let entry = acc.get(nid);
+      if (!entry) {
+        entry = { timeS: 0, byBound: {} };
+        acc.set(nid, entry);
       }
+      entry.timeS += tS;
+      entry.byBound[bound] = (entry.byBound[bound] || 0) + tS;
     };
 
     for (const sc of perfEval.stages) {
       for (const oc of sc.op_costs) {
         const tS = oc.t_total_s * sc.repeat_count;
-        if (tS <= 0) continue;
-        const primaryOrigin = oc.origin_node_ids[0];
-        if (primaryOrigin) {
-          addTo(primaryOrigin, tS, oc.bound_by);
+        if (tS <= 0 || !oc.origin_node_ids.length) continue;
+        // Split leaf latency evenly across fused origins, while deduplicating ancestors so
+        // parent container rollups conserve total step latency without double-counting!
+        const leafShare = tS / oc.origin_node_ids.length;
+        const ancestorsSeen = new Set<string>();
+        const leafSet = new Set(oc.origin_node_ids);
+        for (const oid of oc.origin_node_ids) {
+          bump(oid, leafShare, oc.bound_by);
+          let anc = parentOf.get(oid) ?? null;
+          while (anc) {
+            if (!leafSet.has(anc) && !ancestorsSeen.has(anc)) {
+              ancestorsSeen.add(anc);
+              bump(anc, tS, oc.bound_by);
+            }
+            anc = parentOf.get(anc) ?? null;
+          }
         }
       }
     }
@@ -719,6 +700,7 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
       rawMaxParams: maxParams,
       rawMaxFlops: maxFlops,
       rawMaxKv: maxKv,
+      rawMaxLatency: maxLatency,
     };
   }, [layout, overlay, whatIf, perfByNodeId]);
 
@@ -740,6 +722,9 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
       return focusOrigin === 'code'
         ? { fill: 'var(--hot-fill)', stroke: 'var(--hot-stroke)', strokeWidth: 2.2 }
         : { fill: 'var(--lit-fill)', stroke: 'var(--lit-stroke)', strokeWidth: 2.2 };
+    }
+    if (secondaryHighlightedNodeIds?.has(item.id)) {
+      return { fill: 'var(--hot-fill)', stroke: 'var(--hot-stroke)', strokeWidth: 2.0 };
     }
     if (item.isExpandedContainer) {
       return {
@@ -937,6 +922,16 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
                       <span className="w-2 h-2 rounded-full bg-[#2563eb]" /> 32b
                     </span>
                   </>
+                ) : overlay === 'bound' ? (
+                  <>
+                    <span className="text-[var(--ink-muted)]">Bound-By:</span>
+                    {(['compute', 'memory', 'comm', 'launch'] as const).map((k) => (
+                      <span key={k} className="inline-flex items-center gap-1 capitalize">
+                        <span className="w-2 h-2 rounded-full" style={{ background: boundColor(k).hex }} />
+                        {k}
+                      </span>
+                    ))}
+                  </>
                 ) : (
                   <>
                     <span className="text-[var(--ink-muted)]">
@@ -944,6 +939,8 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
                         ? 'FLOPs'
                         : overlay === 'params'
                         ? 'Params'
+                        : overlay === 'latency'
+                        ? 'Latency (SoL)'
                         : 'KV/State'}
                     </span>
                     <span>0</span>
@@ -959,6 +956,8 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
                         ? formatFlops(overlayStats?.rawMaxFlops || 0)
                         : overlay === 'params'
                         ? formatCount(overlayStats?.rawMaxParams || 0)
+                        : overlay === 'latency'
+                        ? `${(overlayStats?.rawMaxLatency || 0).toFixed(2)}ms`
                         : formatBytes(overlayStats?.rawMaxKv || 0)}
                     </span>
                     <span className="text-[9.5px] text-[var(--ink-muted)]">(visible max)</span>

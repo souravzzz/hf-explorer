@@ -95,3 +95,51 @@ def test_perf_api_hardware_evaluate_and_sweep(tmp_path: Path) -> None:
     assert client.get("/api/perf/cache").json()["sweep_disk_entries"] == 0
     # IRCache remains intact after perf cache purge
     assert client.get("/api/cache").json()["ir_entries"] >= 1
+
+
+def test_perf_api_fused_shard_plan_and_eager_fusion_delta(tmp_path: Path) -> None:
+    app = create_app(cache_dir=tmp_path / "ir", safetensors_cache_dir=tmp_path / "st")
+    client = TestClient(app)
+
+    # 1. Horizontally fused ops (QKV, Gate+Up) inherit ShardAssignment under TP8
+    vllm_resp = client.post(
+        "/api/perf/evaluate",
+        json={
+            "target": "llama-3-8b",
+            "fetch_safetensors_meta": False,
+            "hardware_id": "b200",
+            "engine": "vllm",
+            "parallel": {"tp_attn": 8, "tp_ffn": 8, "tp_moe": 8, "ep": 1, "dp_attn": 1, "pp": 1},
+            "workload": {"phase": "decode", "batch_size": 16, "seq_len": 4096, "kv_len": 4096},
+            "include_fusion_delta": True,
+        },
+    )
+    assert vllm_resp.status_code == 200, vllm_resp.text
+    vllm_ev = vllm_resp.json()
+    fused_by_rule = {f["rule_name"]: f["fused_op_id"] for f in vllm_ev["fusions"]}
+    assert "qkv_parallel_linear" in fused_by_rule
+    assert "merged_gate_up_linear" in fused_by_rule
+    assert fused_by_rule["qkv_parallel_linear"] in vllm_ev["shard_plan"]
+    assert vllm_ev["shard_plan"][fused_by_rule["qkv_parallel_linear"]]["divisor"] == 8
+    assert fused_by_rule["merged_gate_up_linear"] in vllm_ev["shard_plan"]
+    assert vllm_ev["shard_plan"][fused_by_rule["merged_gate_up_linear"]]["divisor"] == 8
+
+    # 2. Eager mode still returns vLLM-vs-Eager fusion_delta when include_fusion_delta=True
+    eager_resp = client.post(
+        "/api/perf/evaluate",
+        json={
+            "target": "llama-3-8b",
+            "fetch_safetensors_meta": False,
+            "hardware_id": "b200",
+            "engine": "eager",
+            "parallel": {"tp_attn": 8, "tp_ffn": 8, "tp_moe": 8, "ep": 1, "dp_attn": 1, "pp": 1},
+            "workload": {"phase": "decode", "batch_size": 16, "seq_len": 4096, "kv_len": 4096},
+            "include_fusion_delta": True,
+        },
+    )
+    assert eager_resp.status_code == 200, eager_resp.text
+    eager_ev = eager_resp.json()
+    assert eager_ev["engine"] == "eager"
+    assert eager_ev["fusion_delta"] is not None
+    assert eager_ev["fusion_delta"]["launches_saved"] > 0
+    assert eager_ev["fusion_delta"]["hbm_bytes_saved_pct"] == vllm_ev["fusion_delta"]["hbm_bytes_saved_pct"]

@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Code2, Layers, PanelRightOpen } from 'lucide-react';
+import { Activity, Code2, Layers, PanelRightOpen } from 'lucide-react';
 import type {
   ExecMode,
   GraphEdge,
@@ -11,12 +11,12 @@ import type {
   SourceRef,
   WhatIfState,
 } from './types/ir';
-import { WhatIfBar } from './components/WhatIfBar';
+import { GlobalWorkbenchHeader } from './components/GlobalWorkbenchHeader';
 import { ModelPicker } from './components/ModelPicker';
 import { ModelCatalog } from './components/ModelCatalog';
 import { DiagramCanvas } from './components/DiagramCanvas';
+import { XRayLocalToolbar } from './components/XRayLocalToolbar';
 import { RightInspector, type InspectorTab } from './components/RightInspector';
-import { PerfContextStrip } from './components/PerfContextStrip';
 import { PerfProfilerView } from './components/PerfProfilerView';
 import { ParetoSweepView } from './components/ParetoSweepView';
 import {
@@ -25,7 +25,7 @@ import {
 } from './components/TraceProgressModal';
 import { getAncestorIds, mapCodeLineToNode, mapNodeToCode } from './lib/sourceSync';
 import { streamTraceProgress, TraceStreamError } from './lib/traceStream';
-import { evaluatePerf, fetchPerfMetadata } from './lib/perfApi';
+import { evaluatePerf, fetchPerfMetadata, pinCompositeKey } from './lib/perfApi';
 import {
   DEFAULT_PARALLEL_CONFIG,
   type EvalResult,
@@ -38,6 +38,7 @@ import {
 } from './types/perf';
 
 const RECENT_STORAGE_KEY = 'hf-explorer:recent-models:v1';
+const PINNED_STORAGE_PREFIX = 'hf-explorer:pinned-pts:v1:';
 
 const PHASE_ERROR_LABELS: Record<string, string> = {
   resolve: 'loading model config',
@@ -93,6 +94,34 @@ function clearLocalRecent(): void {
   }
 }
 
+function readPinnedForModel(modelId: string): SweepPoint[] {
+  if (typeof window === 'undefined' || !modelId) return [];
+  try {
+    const raw = window.localStorage.getItem(`${PINNED_STORAGE_PREFIX}${modelId}`);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter((p) => p && typeof p.point_id === 'string' && typeof p.hardware_id === 'string' && p.parallel)
+      .slice(0, 4);
+  } catch {
+    return [];
+  }
+}
+
+function writePinnedForModel(modelId: string, pts: SweepPoint[]): void {
+  if (typeof window === 'undefined' || !modelId) return;
+  try {
+    if (pts.length === 0) {
+      window.localStorage.removeItem(`${PINNED_STORAGE_PREFIX}${modelId}`);
+    } else {
+      window.localStorage.setItem(`${PINNED_STORAGE_PREFIX}${modelId}`, JSON.stringify(pts.slice(0, 4)));
+    }
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
 function mergeRecentLists(
   serverList: RecentModelSummary[],
   localList: RecentModelSummary[]
@@ -110,45 +139,97 @@ function mergeRecentLists(
     .slice(0, 10);
 }
 
+function isAutoregressiveArchetype(arch: ModelIR['model']['task_archetype']): boolean {
+  return arch === 'causal_lm' || arch === 'vlm';
+}
+
 function readInitialUrlParams(): {
   model: string | null;
   revision: string;
   whatIf: WhatIfState;
   tab: WorkspaceTab;
+  hasExplicitTab: boolean;
+  hasExplicitMode: boolean;
   hw: string;
   engine: 'vllm' | 'eager';
+  parallel: ParallelConfig;
+  prefixLen: number;
+  kvDtype: string | null;
 } {
   const defaults: WhatIfState = {
-    execMode: 'prefill',
+    execMode: 'decode',
     batchSize: 1,
     seqLen: 4096,
     kvLen: 4096,
   };
   if (typeof window === 'undefined') {
-    return { model: null, revision: 'main', whatIf: defaults, tab: 'xray', hw: 'b200', engine: 'vllm' };
+    return {
+      model: null,
+      revision: 'main',
+      whatIf: defaults,
+      tab: 'sweep',
+      hasExplicitTab: false,
+      hasExplicitMode: false,
+      hw: 'b200',
+      engine: 'vllm',
+      parallel: DEFAULT_PARALLEL_CONFIG,
+      prefixLen: 0,
+      kvDtype: null,
+    };
   }
   const sp = new URLSearchParams(window.location.search);
   const model = sp.get('model')?.trim() || null;
   const revision = sp.get('rev')?.trim() || 'main';
   const modeParam = sp.get('mode');
-  const execMode: ExecMode = modeParam === 'decode' ? 'decode' : 'prefill';
+  const hasExplicitMode = modeParam === 'prefill' || modeParam === 'decode';
+  const execMode: ExecMode = modeParam === 'prefill' ? 'prefill' : 'decode';
   const tabParam = sp.get('tab');
-  const tab: WorkspaceTab = tabParam === 'perf' || tabParam === 'sweep' ? tabParam : 'xray';
+  const hasExplicitTab = tabParam === 'sweep' || tabParam === 'perf' || tabParam === 'xray';
+  const tab: WorkspaceTab = hasExplicitTab ? tabParam : 'sweep';
   const hw = sp.get('hw')?.trim() || 'b200';
   const engine: 'vllm' | 'eager' = sp.get('eng') === 'eager' ? 'eager' : 'vllm';
   const parseClamped = (key: string, fallback: number, min: number, max: number) => {
     const v = parseInt(sp.get(key) || '', 10);
     return Number.isFinite(v) ? Math.max(min, Math.min(max, v)) : fallback;
   };
+
+  const tp = parseClamped('tp', 1, 1, 64);
+  const ep = parseClamped('ep', 1, 1, 256);
+  const adp = parseClamped('adp', 1, 1, 256);
+  const pp = parseClamped('pp', 1, 1, 64);
+  const defaultTpMoe = ep > 1 ? 1 : tp;
+  const tpMoe = parseClamped('tp_moe', defaultTpMoe, 1, 64);
+  const spFlag = sp.get('sp') === '1' || sp.get('sp') === 'true';
+  const prefixLen = parseClamped('prefix', 0, 0, 131071);
+  const kvDtypeRaw = sp.get('kvdtype')?.trim() || '';
+  const kvDtype = kvDtypeRaw && kvDtypeRaw !== 'auto' ? kvDtypeRaw : null;
+
+  const parallel: ParallelConfig = {
+    tp_attn: tp,
+    tp_ffn: tp,
+    tp_moe: tpMoe,
+    ep,
+    dp_attn: adp,
+    pp,
+    dp_replicas: 1,
+    sequence_parallel: spFlag && tp > 1,
+    shard_overrides: {},
+  };
+
   return {
     model,
     revision,
     tab,
+    hasExplicitTab,
+    hasExplicitMode,
     hw,
     engine,
+    parallel,
+    prefixLen,
+    kvDtype,
     whatIf: {
       execMode,
-      batchSize: parseClamped('b', defaults.batchSize, 1, 512),
+      batchSize: parseClamped('b', defaults.batchSize, 1, 1024),
       seqLen: parseClamped('s', defaults.seqLen, 1, 131072),
       kvLen: parseClamped('kv', defaults.kvLen, 1, 131072),
     },
@@ -156,17 +237,20 @@ function readInitialUrlParams(): {
 }
 
 function computeDefaultInspectorWidth(): number {
-  if (typeof window === 'undefined') return 480;
-  return Math.round(Math.min(620, Math.max(400, window.innerWidth * 0.43)));
+  if (typeof window === 'undefined') return 460;
+  return Math.round(Math.min(580, Math.max(380, window.innerWidth * 0.4)));
 }
 
 export const App: React.FC = () => {
   const initialUrl = useMemo(() => readInitialUrlParams(), []);
+  const initialUrlConsumedRef = useRef<boolean>(false);
+
   const [presets, setPresets] = useState<PresetSummary[]>([]);
   const [recentModels, setRecentModels] = useState<RecentModelSummary[]>(() => readLocalRecent());
   const [transformersVersion, setTransformersVersion] = useState<string>('');
   const [ir, setIr] = useState<ModelIR | null>(null);
   const [activeRevision, setActiveRevision] = useState<string>(initialUrl.revision);
+  const [activeFetchSafetensors, setActiveFetchSafetensors] = useState<boolean>(true);
   const [loading, setLoading] = useState(false);
   const [showProgressModal, setShowProgressModal] = useState(false);
   const [traceProgress, setTraceProgress] = useState<TraceProgressState | null>(null);
@@ -175,16 +259,21 @@ export const App: React.FC = () => {
   const abortRef = useRef<AbortController | null>(null);
   const modalDelayRef = useRef<number | null>(null);
 
-  // Diagram state (permanently Top-Down execution order)
+  // Diagram state (Tab 3 X-Ray)
   const [expandedIds, setExpandedIds] = useState<Set<string>>(new Set());
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
+  const [secondaryHighlightedNodeIds, setSecondaryHighlightedNodeIds] = useState<Set<string>>(
+    () => new Set()
+  );
   const [selectedEdge, setSelectedEdge] = useState<GraphEdge | null>(null);
   const [focusOrigin, setFocusOrigin] = useState<'diagram' | 'code' | null>(null);
   const [rawOps, setRawOps] = useState(false);
   const [overlay, setOverlay] = useState<OverlayMode>('family');
+  const [drillFromOpLabel, setDrillFromOpLabel] = useState<string | null>(null);
 
-  // Unified Right Inspector state (default OPEN on Details / Model Overview)
-  const [inspectorOpen, setInspectorOpen] = useState<boolean>(true);
+  // Per-tab Inspector state (Tab 2 defaults CLOSED; Tab 3 defaults OPEN)
+  const [perfInspectorOpen, setPerfInspectorOpen] = useState<boolean>(false);
+  const [xrayInspectorOpen, setXrayInspectorOpen] = useState<boolean>(true);
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>('details');
   const [inspectorWidth, setInspectorWidth] = useState<number>(computeDefaultInspectorWidth);
   const [isDraggingSplit, setIsDraggingSplit] = useState(false);
@@ -200,7 +289,7 @@ export const App: React.FC = () => {
     line: number;
   } | null>(null);
 
-  // Live Prefill / Decode What-If state (no global weight precision override!)
+  // Live Prefill / Decode What-If state
   const [whatIf, setWhatIf] = useState<WhatIfState>(initialUrl.whatIf);
 
   // Cross-tab Analytical Performance Workbench state
@@ -209,20 +298,35 @@ export const App: React.FC = () => {
   const [perfDeployment, setPerfDeployment] = useState<PerfDeploymentState>({
     hardwareId: initialUrl.hw,
     engine: initialUrl.engine,
-    parallel: DEFAULT_PARALLEL_CONFIG,
-    prefixLen: 0,
-    kvDtype: null,
+    parallel: initialUrl.parallel,
+    prefixLen: initialUrl.prefixLen,
+    kvDtype: initialUrl.kvDtype,
   });
   const [perfEval, setPerfEval] = useState<EvalResult | null>(null);
   const [perfEvalLoading, setPerfEvalLoading] = useState<boolean>(false);
   const [perfEvalError, setPerfEvalError] = useState<string | null>(null);
+  const [perfRetryNonce, setPerfRetryNonce] = useState<number>(0);
   const [selectedExecOpId, setSelectedExecOpId] = useState<string | null>(null);
+  const [pinnedPts, setPinnedPts] = useState<SweepPoint[]>([]);
+  const lastEvalKeyRef = useRef<string | null>(null);
+
+  const inspectorOpen = workspaceTab === 'perf' ? perfInspectorOpen : xrayInspectorOpen;
+  const setActiveInspectorOpen = useCallback(
+    (next: boolean | ((prev: boolean) => boolean)) => {
+      if (workspaceTab === 'perf') {
+        setPerfInspectorOpen(next);
+      } else if (workspaceTab === 'xray') {
+        setXrayInspectorOpen(next);
+      }
+    },
+    [workspaceTab]
+  );
 
   useEffect(() => {
     fetchPerfMetadata()
       .then((meta) => setHardwareList(meta.hardware))
       .catch(() => {
-        // Non-fatal; fallback hardware list is built into PerfContextStrip
+        // Non-fatal; fallback hardware list is built into views
       });
   }, []);
 
@@ -234,23 +338,78 @@ export const App: React.FC = () => {
     );
   }, [ir]);
 
-  // Reset parallelism to 1x when switching to a different model so stale EP/TP doesn't confuse a dense model
+  // Hydrate pinned configs per model from localStorage
+  useEffect(() => {
+    if (!ir?.model.id) {
+      setPinnedPts([]);
+      return;
+    }
+    setPinnedPts(readPinnedForModel(ir.model.id));
+  }, [ir?.model.id]);
+
+  const handleTogglePin = useCallback(
+    (pt: SweepPoint) => {
+      if (!ir?.model.id) return;
+      const targetKey = pinCompositeKey(pt);
+      setPinnedPts((prev) => {
+        const exists = prev.some((p) => pinCompositeKey(p) === targetKey);
+        const next = exists
+          ? prev.filter((p) => pinCompositeKey(p) !== targetKey)
+          : [...prev, pt].slice(-4);
+        writePinnedForModel(ir.model.id, next);
+        return next;
+      });
+    },
+    [ir?.model.id]
+  );
+
+  const handleClearPins = useCallback(() => {
+    if (!ir?.model.id) return;
+    setPinnedPts([]);
+    writePinnedForModel(ir.model.id, []);
+  }, [ir?.model.id]);
+
+  // Reset per-model deployment & selection when switching to a different model
   const prevModelIdRef = useRef<string | null>(null);
   useEffect(() => {
     const curId = ir?.model.id ?? null;
     if (curId && prevModelIdRef.current && curId !== prevModelIdRef.current) {
-      setPerfDeployment((prev) => ({ ...prev, parallel: DEFAULT_PARALLEL_CONFIG }));
+      setPerfDeployment((prev) => ({
+        ...prev,
+        parallel: DEFAULT_PARALLEL_CONFIG,
+        prefixLen: 0,
+      }));
       setSelectedExecOpId(null);
+      setSecondaryHighlightedNodeIds(new Set());
+      setDrillFromOpLabel(null);
+      setPerfEval(null);
+      lastEvalKeyRef.current = null;
     }
     prevModelIdRef.current = curId;
   }, [ir?.model.id]);
 
-  // Debounced live single-point SoL evaluation against cached ModelIR
+  // Debounced live single-point SoL evaluation (PAUSED while on Tab 1 Sweep!)
+  const evalRequestKey = useMemo(() => {
+    if (!ir) return null;
+    return JSON.stringify({
+      target: ir.model.id,
+      revision: activeRevision,
+      fetchSafetensors: activeFetchSafetensors,
+      whatIf,
+      perfDeployment,
+      perfRetryNonce,
+    });
+  }, [ir, activeRevision, activeFetchSafetensors, whatIf, perfDeployment, perfRetryNonce]);
+
   useEffect(() => {
-    if (!ir) {
+    if (!ir || !evalRequestKey) {
       setPerfEval(null);
+      lastEvalKeyRef.current = null;
       return;
     }
+    if (workspaceTab === 'sweep') return;
+    if (lastEvalKeyRef.current === evalRequestKey) return;
+
     const controller = new AbortController();
     const timer = window.setTimeout(() => {
       setPerfEvalLoading(true);
@@ -258,6 +417,7 @@ export const App: React.FC = () => {
       evaluatePerf({
         target: ir.model.id,
         revision: activeRevision,
+        fetchSafetensors: activeFetchSafetensors,
         hardwareId: perfDeployment.hardwareId,
         engine: perfDeployment.engine,
         parallel: perfDeployment.parallel,
@@ -266,7 +426,10 @@ export const App: React.FC = () => {
           batch_size: whatIf.batchSize,
           seq_len: whatIf.seqLen,
           kv_len: whatIf.kvLen,
-          prefix_len: perfDeployment.prefixLen,
+          prefix_len:
+            whatIf.execMode === 'prefill'
+              ? Math.min(perfDeployment.prefixLen, Math.max(0, whatIf.seqLen - 1))
+              : 0,
           output_tokens: 512,
           kv_dtype: perfDeployment.kvDtype,
           ep_load_factor: 1.0,
@@ -277,6 +440,7 @@ export const App: React.FC = () => {
       })
         .then((res) => {
           if (!controller.signal.aborted) {
+            lastEvalKeyRef.current = evalRequestKey;
             setPerfEval(res);
             setPerfEvalLoading(false);
           }
@@ -287,30 +451,100 @@ export const App: React.FC = () => {
             setPerfEvalLoading(false);
           }
         });
-    }, 90);
+    }, 80);
     return () => {
       window.clearTimeout(timer);
       controller.abort();
     };
-  }, [ir, activeRevision, whatIf, perfDeployment]);
+  }, [
+    ir,
+    evalRequestKey,
+    workspaceTab,
+    activeRevision,
+    activeFetchSafetensors,
+    whatIf,
+    perfDeployment,
+  ]);
 
-  // Sync workspace tab & hardware/engine into URL query string
+  // Single Unified URL Serializer (shareable operating point + clean Launchpad URL)
   useEffect(() => {
-    if (typeof window === 'undefined' || !ir) return;
+    if (typeof window === 'undefined') return;
     const url = new URL(window.location.href);
-    if (workspaceTab !== 'xray') {
-      url.searchParams.set('tab', workspaceTab);
-    } else {
-      url.searchParams.delete('tab');
+    const managedKeys = [
+      'model',
+      'rev',
+      'tab',
+      'mode',
+      'b',
+      's',
+      'kv',
+      'prefix',
+      'hw',
+      'eng',
+      'kvdtype',
+      'tp',
+      'tp_moe',
+      'ep',
+      'adp',
+      'pp',
+      'sp',
+    ];
+    if (!ir) {
+      for (const k of managedKeys) url.searchParams.delete(k);
+      window.history.replaceState({}, '', url.toString());
+      return;
     }
+
+    url.searchParams.set('model', ir.model.id);
+    if (activeRevision && activeRevision !== 'main') {
+      url.searchParams.set('rev', activeRevision);
+    } else {
+      url.searchParams.delete('rev');
+    }
+    url.searchParams.set('tab', workspaceTab);
+    url.searchParams.set('mode', whatIf.execMode);
+    url.searchParams.set('b', String(whatIf.batchSize));
+    if (whatIf.execMode === 'decode') {
+      url.searchParams.set('kv', String(whatIf.kvLen));
+      url.searchParams.delete('s');
+      url.searchParams.delete('prefix');
+    } else {
+      url.searchParams.set('s', String(whatIf.seqLen));
+      url.searchParams.delete('kv');
+      if (perfDeployment.prefixLen > 0) {
+        url.searchParams.set('prefix', String(perfDeployment.prefixLen));
+      } else {
+        url.searchParams.delete('prefix');
+      }
+    }
+
     url.searchParams.set('hw', perfDeployment.hardwareId);
     if (perfDeployment.engine !== 'vllm') {
       url.searchParams.set('eng', perfDeployment.engine);
     } else {
       url.searchParams.delete('eng');
     }
+    if (perfDeployment.kvDtype) {
+      url.searchParams.set('kvdtype', perfDeployment.kvDtype);
+    } else {
+      url.searchParams.delete('kvdtype');
+    }
+
+    const p = perfDeployment.parallel;
+    const setIntOrDel = (k: string, val: number, def: number) => {
+      if (val !== def) url.searchParams.set(k, String(val));
+      else url.searchParams.delete(k);
+    };
+    setIntOrDel('tp', p.tp_attn, 1);
+    setIntOrDel('ep', p.ep, 1);
+    setIntOrDel('adp', p.dp_attn, 1);
+    setIntOrDel('pp', p.pp, 1);
+    setIntOrDel('tp_moe', p.tp_moe, p.ep > 1 ? 1 : p.tp_attn);
+    if (p.sequence_parallel) url.searchParams.set('sp', '1');
+    else url.searchParams.delete('sp');
+
     window.history.replaceState({}, '', url.toString());
-  }, [ir, workspaceTab, perfDeployment.hardwareId, perfDeployment.engine]);
+  }, [ir, activeRevision, workspaceTab, whatIf, perfDeployment]);
 
   const refreshCatalogMeta = useCallback(async () => {
     try {
@@ -333,7 +567,7 @@ export const App: React.FC = () => {
       try {
         await fetch(`/api/cache?${params.toString()}`, { method: 'DELETE' });
       } catch {
-        // still clean up local recent entry even if request fails
+        // still clean up local recent entry
       }
       removeLocalRecent(target, rev);
       setRecentModels((prev) =>
@@ -354,39 +588,6 @@ export const App: React.FC = () => {
     setRecentModels([]);
     await refreshCatalogMeta();
   }, [refreshCatalogMeta]);
-
-  const syncUrlParams = useCallback(
-    (modelId: string | null, rev: string, wi: WhatIfState) => {
-      if (typeof window === 'undefined') return;
-      const url = new URL(window.location.href);
-      if (modelId) {
-        url.searchParams.set('model', modelId);
-        if (rev && rev !== 'main') {
-          url.searchParams.set('rev', rev);
-        } else {
-          url.searchParams.delete('rev');
-        }
-        url.searchParams.set('mode', wi.execMode);
-        url.searchParams.set('b', String(wi.batchSize));
-        if (wi.execMode === 'decode') {
-          url.searchParams.set('kv', String(wi.kvLen));
-          url.searchParams.delete('s');
-        } else {
-          url.searchParams.set('s', String(wi.seqLen));
-          url.searchParams.delete('kv');
-        }
-      } else {
-        url.searchParams.delete('model');
-        url.searchParams.delete('rev');
-        url.searchParams.delete('mode');
-        url.searchParams.delete('b');
-        url.searchParams.delete('s');
-        url.searchParams.delete('kv');
-      }
-      window.history.replaceState({}, '', url.toString());
-    },
-    []
-  );
 
   const clearModalDelay = useCallback(() => {
     if (modalDelayRef.current !== null) {
@@ -430,7 +631,6 @@ export const App: React.FC = () => {
         },
         startedAt: Date.now(),
       });
-      // Delay overlay reveal slightly so <140ms disk-cache hits never flicker a modal
       modalDelayRef.current = window.setTimeout(() => {
         if (!controller.signal.aborted) {
           setShowProgressModal(true);
@@ -492,13 +692,33 @@ export const App: React.FC = () => {
         }
         const data: ModelIR = await res.json();
         if (controller.signal.aborted) return;
+
+        // Smart default landing tab & execution mode based on model archetype
+        const isFirstLoad = !initialUrlConsumedRef.current;
+        initialUrlConsumedRef.current = true;
+        const autoregressive = isAutoregressiveArchetype(data.model.task_archetype);
+
+        if (!isFirstLoad || !initialUrl.hasExplicitTab) {
+          setWorkspaceTab(autoregressive ? 'sweep' : 'xray');
+        }
+        if (!isFirstLoad || !initialUrl.hasExplicitMode) {
+          setWhatIf((prev) => ({
+            ...prev,
+            execMode: autoregressive ? 'decode' : 'prefill',
+          }));
+        }
+
         setIr(data);
         setActiveRevision(ready.revision);
+        setActiveFetchSafetensors(fetchSafetensors);
         setExpandedIds(new Set());
         setSelectedNodeId(null);
+        setSecondaryHighlightedNodeIds(new Set());
         setSelectedEdge(null);
         setFocusOrigin(null);
         setLineMatchInfo(null);
+        setDrillFromOpLabel(null);
+        setPerfInspectorOpen(false);
         const primary =
           Object.values(data.sources).find((s) => s.is_primary)?.file_id ||
           Object.keys(data.sources)[0] ||
@@ -539,15 +759,10 @@ export const App: React.FC = () => {
         }
       }
     },
-    [clearModalDelay, refreshCatalogMeta]
+    [clearModalDelay, refreshCatalogMeta, initialUrl.hasExplicitTab, initialUrl.hasExplicitMode]
   );
 
-  // Sync active model + What-If parameters to URL search params
-  useEffect(() => {
-    syncUrlParams(ir?.model.id ?? null, activeRevision, whatIf);
-  }, [ir, activeRevision, whatIf, syncUrlParams]);
-
-  // Initial catalog fetch: ONLY auto-trace if URL ?model= or CLI initial_model was explicitly given!
+  // Initial catalog fetch: auto-trace only if URL ?model= or CLI initial_model was given
   useEffect(() => {
     (async () => {
       try {
@@ -565,7 +780,7 @@ export const App: React.FC = () => {
     })();
   }, [initialUrl.model, initialUrl.revision, loadModel, refreshCatalogMeta]);
 
-  // Global Cmd/Ctrl+K shortcut to open Model Picker or focus Launchpad search
+  // Global Cmd/Ctrl+K shortcut
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
@@ -586,8 +801,13 @@ export const App: React.FC = () => {
   const handleGoHome = useCallback(() => {
     cancelLoading();
     setIr(null);
+    setPerfEval(null);
+    lastEvalKeyRef.current = null;
     setSelectedNodeId(null);
+    setSecondaryHighlightedNodeIds(new Set());
     setSelectedEdge(null);
+    setSelectedExecOpId(null);
+    setDrillFromOpLabel(null);
     setError(null);
     setPickerOpen(false);
   }, [cancelLoading]);
@@ -595,13 +815,12 @@ export const App: React.FC = () => {
   // Draggable vertical splitter for Right Inspector
   useEffect(() => {
     const clampWidth = (w: number) => {
-      const maxW = Math.max(420, Math.round(window.innerWidth * 0.65));
-      return Math.max(360, Math.min(maxW, Math.round(w)));
+      const maxW = Math.max(420, Math.round(window.innerWidth * 0.62));
+      return Math.max(340, Math.min(maxW, Math.round(w)));
     };
     const onMove = (e: MouseEvent) => {
       if (!draggingRef.current) return;
-      const nextWidth = window.innerWidth - e.clientX;
-      setInspectorWidth(clampWidth(nextWidth));
+      setInspectorWidth(clampWidth(window.innerWidth - e.clientX));
     };
     const onUp = () => {
       if (!draggingRef.current) return;
@@ -609,9 +828,7 @@ export const App: React.FC = () => {
       setIsDraggingSplit(false);
       document.body.style.cursor = '';
     };
-    const onResize = () => {
-      setInspectorWidth((cur) => clampWidth(cur));
-    };
+    const onResize = () => setInspectorWidth((cur) => clampWidth(cur));
     window.addEventListener('mousemove', onMove);
     window.addEventListener('mouseup', onUp);
     window.addEventListener('resize', onResize);
@@ -651,6 +868,7 @@ export const App: React.FC = () => {
     (nodeId: string | null) => {
       setSelectedEdge(null);
       setSelectedNodeId(nodeId);
+      setSecondaryHighlightedNodeIds(new Set());
       setFocusOrigin(nodeId ? 'diagram' : null);
       setLineMatchInfo(null);
       if (nodeId) {
@@ -665,32 +883,42 @@ export const App: React.FC = () => {
     setLineMatchInfo(null);
     if (edge) {
       setSelectedNodeId(null);
+      setSecondaryHighlightedNodeIds(new Set());
       setFocusOrigin(null);
     }
   }, []);
 
   const handleClearSelection = useCallback(() => {
     setSelectedNodeId(null);
+    setSecondaryHighlightedNodeIds(new Set());
     setSelectedEdge(null);
     setFocusOrigin(null);
     setLineMatchInfo(null);
   }, []);
 
-  // Jump to any node (e.g. from quick search `/`, Model Overview bottleneck, or edge Inspector), auto-expanding ancestors
   const handleJumpToNode = useCallback(
-    (nodeId: string) => {
+    (nodeId: string, extraHighlightIds: string[] = []) => {
       if (!ir) return;
       const nodesById = new Map(ir.nodes.map((n) => [n.id, n]));
-      const ancestors = getAncestorIds(nodesById, nodeId);
-      if (ancestors.length > 0) {
+      const allIds = [nodeId, ...extraHighlightIds];
+      const toExpand = new Set<string>();
+      for (const nid of allIds) {
+        for (const anc of getAncestorIds(nodesById, nid)) {
+          toExpand.add(anc);
+        }
+      }
+      if (toExpand.size > 0) {
         setExpandedIds((prev) => {
           const next = new Set(prev);
-          for (const anc of ancestors) next.add(anc);
+          for (const anc of toExpand) next.add(anc);
           return next;
         });
       }
       setSelectedEdge(null);
       setSelectedNodeId(nodeId);
+      setSecondaryHighlightedNodeIds(
+        new Set(extraHighlightIds.filter((id) => id !== nodeId))
+      );
       setFocusOrigin('code');
       setLineMatchInfo(null);
       syncCodeToNode(nodeId);
@@ -698,7 +926,6 @@ export const App: React.FC = () => {
     [ir, syncCodeToNode]
   );
 
-  // Code -> Diagram sync (supports sub-line col_offset & cycling multi-op lines)
   const handleClickCodeLine = useCallback(
     (fileId: string, lineNumber: number, colOffset?: number) => {
       if (!ir) return;
@@ -711,6 +938,7 @@ export const App: React.FC = () => {
       });
       setSelectedEdge(null);
       setSelectedNodeId(hit.nodeId);
+      setSecondaryHighlightedNodeIds(new Set());
       setFocusOrigin('code');
       const idx = Math.max(0, hit.allMatches.indexOf(hit.nodeId));
       setLineMatchInfo(
@@ -724,74 +952,74 @@ export const App: React.FC = () => {
 
   const handleOpenInspectorTab = useCallback(
     (tab: InspectorTab) => {
-      setInspectorOpen(true);
+      setActiveInspectorOpen(true);
       setInspectorTab(tab);
       if (tab === 'code' && selectedNodeId) {
         syncCodeToNode(selectedNodeId);
       }
     },
-    [selectedNodeId, syncCodeToNode]
+    [setActiveInspectorOpen, selectedNodeId, syncCodeToNode]
   );
 
   const handleToggleInspectorTab = useCallback(
     (tab: InspectorTab) => {
       if (inspectorOpen && inspectorTab === tab) {
-        setInspectorOpen(false);
+        setActiveInspectorOpen(false);
         return;
       }
-      setInspectorOpen(true);
+      setActiveInspectorOpen(true);
       setInspectorTab(tab);
       if (tab === 'code' && selectedNodeId) {
         syncCodeToNode(selectedNodeId);
       }
     },
-    [inspectorOpen, inspectorTab, selectedNodeId, syncCodeToNode]
+    [inspectorOpen, inspectorTab, setActiveInspectorOpen, selectedNodeId, syncCodeToNode]
   );
 
   const handleToggleInspectorOpen = useCallback(() => {
-    setInspectorOpen((prev) => {
+    setActiveInspectorOpen((prev) => {
       const next = !prev;
       if (next && inspectorTab === 'code' && selectedNodeId) {
         syncCodeToNode(selectedNodeId);
       }
       return next;
     });
-  }, [inspectorTab, selectedNodeId, syncCodeToNode]);
+  }, [setActiveInspectorOpen, inspectorTab, selectedNodeId, syncCodeToNode]);
 
   const handleFlipInspectorTab = useCallback(() => {
     const nextTab: InspectorTab = inspectorTab === 'details' ? 'code' : 'details';
-    setInspectorOpen(true);
+    setActiveInspectorOpen(true);
     setInspectorTab(nextTab);
     if (nextTab === 'code' && selectedNodeId) {
       syncCodeToNode(selectedNodeId);
     }
-  }, [inspectorTab, selectedNodeId, syncCodeToNode]);
+  }, [inspectorTab, setActiveInspectorOpen, selectedNodeId, syncCodeToNode]);
 
   const handleOpenCodeForNode = useCallback(
     (nodeId: string) => {
-      setInspectorOpen(true);
+      setActiveInspectorOpen(true);
       setInspectorTab('code');
       syncCodeToNode(nodeId);
     },
-    [syncCodeToNode]
+    [setActiveInspectorOpen, syncCodeToNode]
   );
 
-  const handleJumpToCodeRef = useCallback((ref: SourceRef) => {
-    setInspectorOpen(true);
-    setInspectorTab('code');
-    setActiveFile(ref.file);
-    setScrollToLine(ref.start_line);
-    setScrollNonce((n) => n + 1);
-  }, []);
+  const handleJumpToCodeRef = useCallback(
+    (ref: SourceRef) => {
+      setActiveInspectorOpen(true);
+      setInspectorTab('code');
+      setActiveFile(ref.file);
+      setScrollToLine(ref.start_line);
+      setScrollNonce((n) => n + 1);
+    },
+    [setActiveInspectorOpen]
+  );
 
   const handleToggleExpand = useCallback((nodeId: string) => {
     setExpandedIds((prev) => {
       const next = new Set(prev);
-      if (next.has(nodeId)) {
-        next.delete(nodeId);
-      } else {
-        next.add(nodeId);
-      }
+      if (next.has(nodeId)) next.delete(nodeId);
+      else next.add(nodeId);
       return next;
     });
   }, []);
@@ -812,9 +1040,7 @@ export const App: React.FC = () => {
       for (const n of ir.nodes) {
         if (!n.is_expandable) continue;
         const parentVisible = n.parent_id == null || prev.has(n.parent_id);
-        if (parentVisible && !prev.has(n.id)) {
-          next.add(n.id);
-        }
+        if (parentVisible && !prev.has(n.id)) next.add(n.id);
       }
       return next;
     });
@@ -824,71 +1050,95 @@ export const App: React.FC = () => {
     setExpandedIds(new Set());
   }, []);
 
+  // Resolve full OpCost + stage metadata for selectedExecOpId
+  const selectedExecOpEntry = useMemo(() => {
+    if (!perfEval || !selectedExecOpId) return null;
+    for (const sc of perfEval.stages) {
+      for (const op of sc.op_costs) {
+        if (op.exec_op_id === selectedExecOpId) {
+          return { op, stageLabel: sc.label, repeatCount: sc.repeat_count };
+        }
+      }
+    }
+    return null;
+  }, [perfEval, selectedExecOpId]);
+
   // Cross-tab investigation handlers
   const handleSelectPerfOp = useCallback(
     (op: OpCost) => {
       setSelectedExecOpId(op.exec_op_id);
+      setPerfInspectorOpen(true);
+      setInspectorTab('details');
       const origin = op.origin_node_ids[0];
       if (origin && ir) {
         setSelectedEdge(null);
         setSelectedNodeId(origin);
         setFocusOrigin('diagram');
         syncCodeToNode(origin);
+      } else {
+        setSelectedNodeId(null);
       }
     },
     [ir, syncCodeToNode]
   );
 
-  const handleRevealInXRay = useCallback(
-    (originNodeId: string) => {
+  const handleRevealOpInXRay = useCallback(
+    (op: OpCost, preferBoundOverlay = false) => {
+      const primary = op.origin_node_ids[0];
+      if (!primary) return;
+      setSelectedExecOpId(op.exec_op_id);
+      setDrillFromOpLabel(op.display_label);
+      setOverlay(preferBoundOverlay ? 'bound' : 'latency');
       setWorkspaceTab('xray');
-      handleJumpToNode(originNodeId);
+      handleJumpToNode(primary, op.origin_node_ids.slice(1));
     },
     [handleJumpToNode]
   );
 
-  const handleOpenCodeForPerfNode = useCallback(
-    (originNodeId: string) => {
-      setSelectedNodeId(originNodeId);
-      handleOpenCodeForNode(originNodeId);
+  const handleOpenCodeForOp = useCallback(
+    (op: OpCost) => {
+      setSelectedExecOpId(op.exec_op_id);
+      const origin = op.origin_node_ids[0];
+      if (!origin) return;
+      setSelectedNodeId(origin);
+      setPerfInspectorOpen(true);
+      setInspectorTab('code');
+      syncCodeToNode(origin);
     },
-    [handleOpenCodeForNode]
+    [syncCodeToNode]
   );
+
+  const applySweepPointState = useCallback((pt: SweepPoint) => {
+    setPerfDeployment((prev) => ({
+      ...prev,
+      hardwareId: pt.hardware_id,
+      engine: pt.engine === 'eager' ? 'eager' : 'vllm',
+      parallel: pt.parallel,
+      kvDtype: pt.kv_dtype,
+      prefixLen: pt.prefix_len ?? 0,
+    }));
+    setWhatIf((prev) => ({
+      ...prev,
+      execMode: pt.phase,
+      batchSize: Math.max(1, pt.batch_size),
+      seqLen: pt.seq_len,
+      kvLen: pt.kv_len,
+    }));
+  }, []);
 
   const handleInspectSweepPoint = useCallback(
     (pt: SweepPoint, targetTab: 'perf' | 'xray') => {
-      setPerfDeployment((prev) => ({
-        ...prev,
-        hardwareId: pt.hardware_id,
-        engine: pt.engine === 'eager' ? 'eager' : 'vllm',
-        parallel: pt.parallel,
-        kvDtype: pt.kv_dtype,
-      }));
-      setWhatIf((prev) => ({
-        ...prev,
-        execMode: pt.phase,
-        batchSize: Math.max(1, pt.batch_size),
-        seqLen: pt.seq_len,
-        kvLen: pt.kv_len,
-      }));
+      applySweepPointState(pt);
       setWorkspaceTab(targetTab);
     },
-    []
+    [applySweepPointState]
   );
-
-  const handleQuickApplyParallel = useCallback((parallel: ParallelConfig) => {
-    setPerfDeployment((prev) => ({ ...prev, parallel }));
-  }, []);
-
-  const handleQuickSwitchHardware = useCallback((hardwareId: string) => {
-    setPerfDeployment((prev) => ({ ...prev, hardwareId }));
-  }, []);
 
   const handleToggleEngine = useCallback(() => {
     setPerfDeployment((prev) => ({ ...prev, engine: prev.engine === 'vllm' ? 'eager' : 'vllm' }));
   }, []);
 
-  // Global cross-tab keyboard shortcuts (1/2/3 tabs, F toggle vLLM/Eager, G reveal selected op in X-Ray)
+  // Global cross-tab keyboard shortcuts (1=Sweep, 2=Perf, 3=X-Ray; ]/[I/C on Tabs 2–3; F on Tabs 1–2; G on Tab 2)
   useEffect(() => {
     if (!ir) return;
     const onKeyDown = (e: KeyboardEvent) => {
@@ -898,26 +1148,55 @@ export const App: React.FC = () => {
         (target.tagName === 'INPUT' ||
           target.tagName === 'TEXTAREA' ||
           target.tagName === 'SELECT' ||
-          target.isContentEditable)
+          target.isContentEditable ||
+          target.closest('.cm-editor'))
       ) {
         return;
       }
       if (e.metaKey || e.ctrlKey || e.altKey) return;
-      if (e.key === '1') {
-        setWorkspaceTab('xray');
-      } else if (e.key === '2') {
-        setWorkspaceTab('perf');
-      } else if (e.key === '3') {
+      const k = e.key;
+      if (k === '1') {
         setWorkspaceTab('sweep');
-      } else if (e.key === 'f' || e.key === 'F') {
+      } else if (k === '2') {
+        setWorkspaceTab('perf');
+      } else if (k === '3') {
+        setWorkspaceTab('xray');
+      } else if ((k === 'f' || k === 'F') && workspaceTab !== 'xray') {
+        e.preventDefault();
         handleToggleEngine();
-      } else if ((e.key === 'g' || e.key === 'G') && workspaceTab === 'perf' && selectedNodeId) {
-        handleRevealInXRay(selectedNodeId);
+      } else if ((k === 'g' || k === 'G') && workspaceTab === 'perf' && selectedExecOpEntry?.op) {
+        if (selectedExecOpEntry.op.origin_node_ids.length > 0) {
+          e.preventDefault();
+          handleRevealOpInXRay(selectedExecOpEntry.op, false);
+        }
+      } else if (workspaceTab === 'perf' || workspaceTab === 'xray') {
+        if (k === ']') {
+          e.preventDefault();
+          handleToggleInspectorOpen();
+        } else if (k === '[') {
+          e.preventDefault();
+          handleFlipInspectorTab();
+        } else if (k === 'i' || k === 'I') {
+          e.preventDefault();
+          handleToggleInspectorTab('details');
+        } else if (k === 'c' || k === 'C') {
+          e.preventDefault();
+          handleToggleInspectorTab('code');
+        }
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [ir, workspaceTab, selectedNodeId, handleToggleEngine, handleRevealInXRay]);
+  }, [
+    ir,
+    workspaceTab,
+    selectedExecOpEntry,
+    handleToggleEngine,
+    handleRevealOpInXRay,
+    handleToggleInspectorOpen,
+    handleFlipInspectorTab,
+    handleToggleInspectorTab,
+  ]);
 
   const activeHardwareSpec = useMemo(
     () => hardwareList.find((h) => h.id === perfDeployment.hardwareId) ?? null,
@@ -935,35 +1214,19 @@ export const App: React.FC = () => {
 
   return (
     <div className="h-screen w-screen flex flex-col overflow-hidden bg-[var(--bg-canvas)]">
-      <WhatIfBar
+      {/* Unified 44px Global Chrome (100% live across all 3 stages) */}
+      <GlobalWorkbenchHeader
         ir={ir}
         loading={loading}
+        activeTab={workspaceTab}
+        onChangeTab={setWorkspaceTab}
         whatIf={whatIf}
         onWhatIfChange={setWhatIf}
-        overlay={overlay}
-        onOverlayChange={setOverlay}
-        rawOps={rawOps}
-        onRawOpsChange={setRawOps}
-        inspectorOpen={inspectorOpen}
-        inspectorTab={inspectorTab}
-        onOpenInspectorTab={handleOpenInspectorTab}
-        onToggleInspectorOpen={handleToggleInspectorOpen}
+        deployment={perfDeployment}
+        onChangeDeployment={setPerfDeployment}
         onOpenPicker={() => setPickerOpen(true)}
         onGoHome={handleGoHome}
       />
-
-      {ir && (
-        <PerfContextStrip
-          activeTab={workspaceTab}
-          onChangeTab={setWorkspaceTab}
-          hardwareList={hardwareList}
-          deployment={perfDeployment}
-          onChangeDeployment={setPerfDeployment}
-          isMoE={isCurrentModelMoE}
-          evalResult={perfEval}
-          evalLoading={perfEvalLoading}
-        />
-      )}
 
       {error && (
         <div className="px-4 py-2 bg-[#fef2f2] border-b border-[#fecaca] text-xs text-[#991b1b] flex items-center justify-between shrink-0">
@@ -978,157 +1241,219 @@ export const App: React.FC = () => {
         </div>
       )}
 
-      {/* Main Workspace (X-Ray | Perf & Roofline | Sweep & Pareto) */}
+      {/* Main Workspace (1. Sweep & Pareto → 2. Perf & Roofline → 3. Architecture X-Ray) */}
       <main className="flex-1 flex min-h-0 overflow-hidden relative">
         {ir ? (
-          workspaceTab === 'sweep' ? (
-            <ParetoSweepView
-              modelId={ir.model.id}
-              revision={activeRevision}
-              isMoE={isCurrentModelMoE}
-              phase={whatIf.execMode}
-              engine={perfDeployment.engine}
-              kvDtype={perfDeployment.kvDtype}
-              hardwareList={hardwareList}
-              onInspectPoint={handleInspectSweepPoint}
-            />
-          ) : (
-            <>
-              {/* Left Pane: Architecture X-Ray OR Perf & Roofline Profiler */}
-              <section className="flex-1 h-full min-w-0 overflow-hidden">
-                {workspaceTab === 'perf' ? (
-                  <PerfProfilerView
-                    evalResult={perfEval}
-                    loading={perfEvalLoading}
-                    error={perfEvalError}
-                    hardwareSpec={activeHardwareSpec}
-                    deployment={perfDeployment}
-                    isMoE={isCurrentModelMoE}
-                    selectedExecOpId={selectedExecOpId}
-                    onSelectOp={handleSelectPerfOp}
-                    onRevealInXRay={handleRevealInXRay}
-                    onOpenCodeForNode={handleOpenCodeForPerfNode}
-                    onQuickApplyParallel={handleQuickApplyParallel}
-                    onQuickSwitchHardware={handleQuickSwitchHardware}
-                    onToggleEngine={handleToggleEngine}
-                  />
-                ) : (
-                  <DiagramCanvas
-                    ir={ir}
-                    expandedIds={expandedIds}
-                    selectedNodeId={selectedNodeId}
-                    selectedEdge={selectedEdge}
-                    focusOrigin={focusOrigin}
-                    rawOps={rawOps}
-                    overlay={overlay}
-                    whatIf={whatIf}
-                    perfEval={perfEval}
-                    inspectorOpen={inspectorOpen}
-                    disabled={loading}
-                    onSelectNode={handleSelectNodeFromDiagram}
-                    onSelectEdge={handleSelectEdge}
-                    onJumpToNode={handleJumpToNode}
-                    onToggleExpand={handleToggleExpand}
-                    onCollapseContainer={handleCollapseContainer}
-                    onToggleInspectorOpen={handleToggleInspectorOpen}
-                    onOpenInspectorTab={handleOpenInspectorTab}
-                    onToggleInspectorTab={handleToggleInspectorTab}
-                    onFlipInspectorTab={handleFlipInspectorTab}
-                    onExpandAll={handleExpandOneLevel}
-                    onCollapseAll={handleCollapseAll}
-                  />
-                )}
-              </section>
+          <>
+            {/* Tab 1: Sweep & Pareto (KEPT ALIVE via CSS hidden so pins, SLA, filters & zoom persist!) */}
+            <div
+              className={
+                workspaceTab === 'sweep'
+                  ? 'flex-1 flex min-h-0 min-w-0 overflow-hidden'
+                  : 'hidden'
+              }
+            >
+              <ParetoSweepView
+                isActive={workspaceTab === 'sweep'}
+                modelId={ir.model.id}
+                revision={activeRevision}
+                fetchSafetensors={activeFetchSafetensors}
+                isMoE={isCurrentModelMoE}
+                taskArchetype={ir.model.task_archetype}
+                whatIf={whatIf}
+                onWhatIfChange={setWhatIf}
+                engine={perfDeployment.engine}
+                kvDtype={perfDeployment.kvDtype}
+                prefixLen={perfDeployment.prefixLen}
+                hardwareList={hardwareList}
+                pinnedPts={pinnedPts}
+                onTogglePin={handleTogglePin}
+                onClearPins={handleClearPins}
+                onInspectPoint={handleInspectSweepPoint}
+              />
+            </div>
 
-            {inspectorOpen ? (
+            {/* Tab 2 & Tab 3 Workspace + Contextual Right Inspector */}
+            {workspaceTab !== 'sweep' && (
               <>
-                {/* Draggable Vertical Splitter (double-click to reset width) */}
-                <div
-                  role="separator"
-                  aria-orientation="vertical"
-                  aria-label="Resize X-Ray and Inspector panes"
-                  onMouseDown={() => {
-                    draggingRef.current = true;
-                    setIsDraggingSplit(true);
-                    document.body.style.cursor = 'col-resize';
-                  }}
-                  onDoubleClick={() => setInspectorWidth(computeDefaultInspectorWidth())}
-                  className={`w-1.5 cursor-col-resize transition-colors shrink-0 relative group ${
-                    isDraggingSplit
-                      ? 'bg-[var(--accent-blue)]'
-                      : 'bg-[var(--border-hairline)] hover:bg-[var(--accent-blue)]/60'
-                  }`}
-                  title="Drag to resize · Double-click to reset"
-                >
-                  <div className="absolute inset-y-0 -left-1 -right-1" />
-                </div>
+                <section className="flex-1 h-full min-w-0 flex flex-col overflow-hidden">
+                  {workspaceTab === 'perf' ? (
+                    <PerfProfilerView
+                      evalResult={perfEval}
+                      loading={perfEvalLoading}
+                      error={perfEvalError}
+                      hardwareList={hardwareList}
+                      hardwareSpec={activeHardwareSpec}
+                      deployment={perfDeployment}
+                      whatIf={whatIf}
+                      isMoE={isCurrentModelMoE}
+                      selectedExecOpId={selectedExecOpId}
+                      pinnedPts={pinnedPts}
+                      inspectorOpen={perfInspectorOpen}
+                      onChangeDeployment={setPerfDeployment}
+                      onWhatIfChange={setWhatIf}
+                      onBackToPareto={() => setWorkspaceTab('sweep')}
+                      onApplyPinnedPoint={applySweepPointState}
+                      onSelectOp={handleSelectPerfOp}
+                      onRevealOpInXRay={handleRevealOpInXRay}
+                      onOpenCodeForOp={handleOpenCodeForOp}
+                      onToggleInspector={handleToggleInspectorOpen}
+                      onRetry={() => {
+                        lastEvalKeyRef.current = null;
+                        setPerfRetryNonce((n) => n + 1);
+                      }}
+                    />
+                  ) : (
+                    <>
+                      <XRayLocalToolbar
+                        whatIf={whatIf}
+                        onWhatIfChange={setWhatIf}
+                        overlay={overlay}
+                        onOverlayChange={setOverlay}
+                        rawOps={rawOps}
+                        onRawOpsChange={setRawOps}
+                        inspectorOpen={xrayInspectorOpen}
+                        onToggleInspectorOpen={handleToggleInspectorOpen}
+                        deployment={perfDeployment}
+                        perfEval={perfEval}
+                        drillFromOpLabel={drillFromOpLabel}
+                        onBackToProfiler={() => setWorkspaceTab('perf')}
+                      />
+                      <div className="flex-1 min-h-0 overflow-hidden">
+                        <DiagramCanvas
+                          ir={ir}
+                          expandedIds={expandedIds}
+                          selectedNodeId={selectedNodeId}
+                          secondaryHighlightedNodeIds={secondaryHighlightedNodeIds}
+                          selectedEdge={selectedEdge}
+                          focusOrigin={focusOrigin}
+                          rawOps={rawOps}
+                          overlay={overlay}
+                          whatIf={whatIf}
+                          perfEval={perfEval}
+                          inspectorOpen={xrayInspectorOpen}
+                          disabled={loading}
+                          onSelectNode={handleSelectNodeFromDiagram}
+                          onSelectEdge={handleSelectEdge}
+                          onJumpToNode={(nid) => handleJumpToNode(nid)}
+                          onToggleExpand={handleToggleExpand}
+                          onCollapseContainer={handleCollapseContainer}
+                          onOpenInspectorTab={handleOpenInspectorTab}
+                          onExpandAll={handleExpandOneLevel}
+                          onCollapseAll={handleCollapseAll}
+                        />
+                      </div>
+                    </>
+                  )}
+                </section>
 
-                {/* Right Pane: Full-Height Unified Inspector (Details | Code) */}
-                <div
-                  style={{ width: `${inspectorWidth}px` }}
-                  className="h-full shrink-0 min-w-[340px] max-w-[65vw] overflow-hidden"
-                >
-                  <RightInspector
-                    ir={ir}
-                    activeTab={inspectorTab}
-                    onChangeTab={handleOpenInspectorTab}
-                    onCollapse={() => setInspectorOpen(false)}
-                    selectedNode={selectedNode}
-                    selectedEdge={selectedEdge}
-                    whatIf={whatIf}
-                    activeFile={activeFile}
-                    onSelectFile={setActiveFile}
-                    highlightedLines={highlightedLines}
-                    callChain={codeSync.callChain}
-                    scrollToLine={scrollToLine}
-                    scrollNonce={scrollNonce}
-                    lineMatchInfo={lineMatchInfo}
-                    onSelectNode={handleJumpToNode}
-                    onClearSelection={handleClearSelection}
-                    onOpenCodeForNode={handleOpenCodeForNode}
-                    onClickCodeLine={handleClickCodeLine}
-                    onJumpToCodeRef={handleJumpToCodeRef}
-                  />
-                </div>
+                {inspectorOpen ? (
+                  <>
+                    {/* Draggable Vertical Splitter */}
+                    <div
+                      role="separator"
+                      aria-orientation="vertical"
+                      aria-label="Resize workspace and Inspector panes"
+                      onMouseDown={() => {
+                        draggingRef.current = true;
+                        setIsDraggingSplit(true);
+                        document.body.style.cursor = 'col-resize';
+                      }}
+                      onDoubleClick={() => setInspectorWidth(computeDefaultInspectorWidth())}
+                      className={`w-1.5 cursor-col-resize transition-colors shrink-0 relative group ${
+                        isDraggingSplit
+                          ? 'bg-[var(--accent-blue)]'
+                          : 'bg-[var(--border-hairline)] hover:bg-[var(--accent-blue)]/60'
+                      }`}
+                      title="Drag to resize · Double-click to reset"
+                    >
+                      <div className="absolute inset-y-0 -left-1 -right-1" />
+                    </div>
+
+                    {/* Right Pane: Contextual Inspector (Op SoL | HF Source on Tab 2; Details | HF Source on Tab 3) */}
+                    <div
+                      style={{ width: `${inspectorWidth}px` }}
+                      className="h-full shrink-0 min-w-[340px] max-w-[62vw] overflow-hidden"
+                    >
+                      <RightInspector
+                        mode={workspaceTab === 'perf' ? 'perf' : 'xray'}
+                        ir={ir}
+                        activeTab={inspectorTab}
+                        onChangeTab={handleOpenInspectorTab}
+                        onCollapse={() => setActiveInspectorOpen(false)}
+                        selectedNode={selectedNode}
+                        selectedEdge={selectedEdge}
+                        whatIf={whatIf}
+                        perfEval={perfEval}
+                        hardwareSpec={activeHardwareSpec}
+                        selectedExecOp={selectedExecOpEntry}
+                        activeFile={activeFile}
+                        onSelectFile={setActiveFile}
+                        highlightedLines={highlightedLines}
+                        callChain={codeSync.callChain}
+                        scrollToLine={scrollToLine}
+                        scrollNonce={scrollNonce}
+                        lineMatchInfo={lineMatchInfo}
+                        onSelectNode={(nid) => {
+                          if (workspaceTab === 'perf') {
+                            setDrillFromOpLabel(selectedExecOpEntry?.op.display_label ?? null);
+                            setOverlay('latency');
+                            setWorkspaceTab('xray');
+                          }
+                          handleJumpToNode(nid);
+                        }}
+                        onClearSelection={handleClearSelection}
+                        onOpenCodeForNode={handleOpenCodeForNode}
+                        onClickCodeLine={handleClickCodeLine}
+                        onJumpToCodeRef={handleJumpToCodeRef}
+                        onRevealOpInXRay={(op) => handleRevealOpInXRay(op, false)}
+                        onOpenCodeForOp={handleOpenCodeForOp}
+                      />
+                    </div>
+                  </>
+                ) : (
+                  /* Docked Right-Edge Re-Expand Rail when Inspector is Hidden */
+                  <div
+                    data-testid="inspector-collapsed-rail"
+                    className="w-9 h-full border-l border-[var(--border-hairline)] bg-[var(--bg-chrome)] flex flex-col items-center py-2.5 gap-1.5 shrink-0 select-none"
+                  >
+                    <button
+                      type="button"
+                      onClick={handleToggleInspectorOpen}
+                      className="p-1.5 rounded-md text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] transition-colors"
+                      title="Expand Inspector pane (])"
+                      aria-label="Expand Inspector pane"
+                    >
+                      <PanelRightOpen className="w-4 h-4" />
+                    </button>
+                    <div className="w-4 h-px bg-[var(--border-hairline)] my-0.5" />
+                    <button
+                      type="button"
+                      onClick={() => handleOpenInspectorTab('details')}
+                      className="p-1.5 rounded-md text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] transition-colors"
+                      title={workspaceTab === 'perf' ? 'Open Op SoL view (I)' : 'Open Details view (I)'}
+                      aria-label={workspaceTab === 'perf' ? 'Open Op SoL view' : 'Open Details view'}
+                    >
+                      {workspaceTab === 'perf' ? (
+                        <Activity className="w-4 h-4" />
+                      ) : (
+                        <Layers className="w-4 h-4" />
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleOpenInspectorTab('code')}
+                      className="p-1.5 rounded-md text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] transition-colors"
+                      title="Open HF Source view (C)"
+                      aria-label="Open HF Source view"
+                    >
+                      <Code2 className="w-4 h-4" />
+                    </button>
+                  </div>
+                )}
               </>
-            ) : (
-              /* Docked Right-Edge Re-Expand Rail when Inspector is Hidden */
-              <div
-                data-testid="inspector-collapsed-rail"
-                className="w-9 h-full border-l border-[var(--border-hairline)] bg-[var(--bg-chrome)] flex flex-col items-center py-2.5 gap-1.5 shrink-0 select-none"
-              >
-                <button
-                  type="button"
-                  onClick={handleToggleInspectorOpen}
-                  className="p-1.5 rounded-md text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] transition-colors"
-                  title="Expand Inspector pane (])"
-                  aria-label="Expand Inspector pane"
-                >
-                  <PanelRightOpen className="w-4 h-4" />
-                </button>
-                <div className="w-4 h-px bg-[var(--border-hairline)] my-0.5" />
-                <button
-                  type="button"
-                  onClick={() => handleOpenInspectorTab('details')}
-                  className="p-1.5 rounded-md text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] transition-colors"
-                  title="Open Details view (I)"
-                  aria-label="Open Details view"
-                >
-                  <Layers className="w-4 h-4" />
-                </button>
-                <button
-                  type="button"
-                  onClick={() => handleOpenInspectorTab('code')}
-                  className="p-1.5 rounded-md text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] transition-colors"
-                  title="Open Code view (C)"
-                  aria-label="Open Code view"
-                >
-                  <Code2 className="w-4 h-4" />
-                </button>
-              </div>
             )}
           </>
-          )
         ) : (
           <ModelCatalog
             mode="launchpad"
@@ -1142,7 +1467,7 @@ export const App: React.FC = () => {
           />
         )}
 
-        {/* Live SSE Progress Modal (delayed 140ms so cached <30ms loads never flicker) */}
+        {/* Live SSE Progress Modal (delayed 140ms so cached loads never flicker) */}
         {loading && showProgressModal && traceProgress && (
           <TraceProgressModal state={traceProgress} onCancel={cancelLoading} />
         )}
