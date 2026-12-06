@@ -115,13 +115,13 @@ def solve_symbolic_shape_dual(
             return f"Hkv({dim})"
         return dim
 
-    has_pair = shape2 is not None and len(shape2) == len(shape1)
+    pair_shape = shape2 if (shape2 is not None and len(shape2) == len(shape1)) else None
     rank = len(shape1)
     out: list[str | int] = []
 
     for idx, d1 in enumerate(shape1):
-        if has_pair:
-            d2 = shape2[idx]  # type: ignore[index]
+        if pair_shape is not None:
+            d2 = pair_shape[idx]
             if d1 == d2:
                 out.append(label_constant(d1, idx, rank))
                 continue
@@ -354,8 +354,19 @@ def _activation_per_token(
         else:
             per_tok = 0
         elems += per_tok
-        nbytes += int(round(per_tok * _dtype_bytes(sp.dtype)))
+        nbytes += round(per_tok * _dtype_bytes(sp.dtype))
     return elems, nbytes
+
+
+def conv1d_linear_dims(mod: torch.nn.Module) -> tuple[int, int] | None:
+    """Return `(in_features, out_features)` for HF GPT-2 style `Conv1D` linear layers."""
+    if type(mod).__name__.lower() != "conv1d":
+        return None
+    nx = getattr(mod, "nx", None)
+    nf = getattr(mod, "nf", None)
+    if isinstance(nx, int) and isinstance(nf, int):
+        return nx, nf
+    return None
 
 
 def estimate_leaf_metrics(
@@ -406,7 +417,7 @@ def estimate_leaf_metrics(
         emb_dim = int(mod.embedding_dim)
         p_w = next((p for p in params if p.name.endswith(".weight")), None)
         elem_b = (p_w.effective_bits_per_elem / 8.0) if p_w else act_bytes_per_elem
-        active_weight_bytes = int(round(emb_dim * elem_b))
+        active_weight_bytes = round(emb_dim * elem_b)
     elif mod is not None and isinstance(mod, torch.nn.Linear):
         in_f = int(mod.in_features)
         out_f = int(mod.out_features)
@@ -422,10 +433,9 @@ def estimate_leaf_metrics(
                 dtype=p_w.logical_dtype if p_w else act_dtype,
             )
         )
-    elif mod is not None and type(mod).__name__.lower() == "conv1d" and hasattr(mod, "nx") and hasattr(mod, "nf"):
+    elif mod is not None and (conv1d_dims := conv1d_linear_dims(mod)) is not None:
         # GPT-2 Conv1D (dense linear projection)
-        in_f = int(mod.nx)
-        out_f = int(mod.nf)
+        in_f, out_f = conv1d_dims
         flops_per_token = float(2 * in_f * out_f)
         p_w = next((p for p in params if p.name.endswith(".weight")), None)
         gemm_shapes.append(
@@ -448,8 +458,8 @@ def estimate_leaf_metrics(
         n_exp_i = int(n_experts)
         top_k_i = int(top_k)
         frac = float(top_k_i) / float(n_exp_i)
-        active_params = int(round(total_params * frac))
-        active_weight_bytes = int(round(exec_bytes * frac))
+        active_params = round(total_params * frac)
+        active_weight_bytes = round(exec_bytes * frac)
         moe_total_expert_bytes = exec_bytes
         moe_num_experts = n_exp_i
         moe_top_k = top_k_i
@@ -525,12 +535,12 @@ def estimate_leaf_metrics(
             flops_quad = float(2 * int(heads) * (d_qk + d_v))
             # Compressed MLA KV cache stores [kv_lora_rank + qk_rope_head_dim] per token per layer!
             kv_elems = int(kv_lora_rank) + int(qk_rope_dim or 0)
-            kv_bytes = int(round(kv_elems * act_bytes_per_elem))
+            kv_bytes = round(kv_elems * act_bytes_per_elem)
         elif heads and head_dim:
             flops_quad = float(4 * int(heads) * int(head_dim))
             if kv_heads and not is_cross_attention:
                 kv_elems = int(2 * int(kv_heads) * int(head_dim))
-                kv_bytes = int(round(kv_elems * act_bytes_per_elem))
+                kv_bytes = round(kv_elems * act_bytes_per_elem)
 
         sw = getattr(mod, "sliding_window", None)
         if sw is None and getattr(mod, "layer_type", None) == "sliding_attention":
@@ -551,7 +561,7 @@ def estimate_leaf_metrics(
             state_elems = int(num_v_heads) * int(head_k_dim) * int(head_v_dim)
             if conv_dim:
                 state_elems += int(conv_dim) * max(1, int(conv_k) - 1)
-            state_bytes = int(round(state_elems * act_bytes_per_elem))
+            state_bytes = round(state_elems * act_bytes_per_elem)
 
     act_elems, act_bytes = _activation_per_token(outputs or [], trace_batch, trace_seq)
 

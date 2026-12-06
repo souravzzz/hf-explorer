@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections import defaultdict
 
 from ..resolver import ResolvedModel, resolve_model
-from ..schema import ModelIR
+from ..schema import ModelIR, TraceMode
 from .inputs import build_meta_inputs
 from .meta_tracer import RawTrace, run_meta_trace
 from .semantic_lifter import lift_trace_to_ir
@@ -83,7 +83,7 @@ def trace_resolved_model(
         decoder_seq_len=sdec1,
     )
 
-    trace_mode = "meta_dynamic"
+    trace_mode: TraceMode = "meta_dynamic"
     probe2_shapes: dict[str, list[int]] | None = None
     trace_b, trace_s, trace_sdec = b1, s1, sdec1
 

@@ -109,7 +109,6 @@ def create_app(initial_model: str | None = None) -> FastAPI:
                 search=q,
                 filter="transformers",
                 sort="downloads",
-                direction=-1,
                 limit=limit,
             )
             return [

@@ -22,7 +22,13 @@ dependencies = [
 [project.optional-dependencies]
 dev = [
     "pytest>=8.3.0",
+    "ruff>=0.17.0",
+    "ty>=1.2.0",
 ]
+
+[tool.ruff.lint]
+# Dynamic HF model tracing, HTTP header probing, and API handlers intentionally catch broad fallbacks.
+ignore = ["BLE001", "S110"]
 
 [project.scripts]
 hf-explorer = "hf_explorer.cli:main"

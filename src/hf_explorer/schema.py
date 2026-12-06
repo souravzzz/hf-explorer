@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 from typing import Any, Literal
-from pydantic import BaseModel, Field
 
+from pydantic import BaseModel, Field
 
 SemanticFamily = Literal[
     "embedding",
@@ -49,6 +49,18 @@ DtypeSource = Literal[
     "meta_default",
 ]
 
+QuantAuxRole = Literal["scale", "scale_inv", "zero_point", "global_scale", "g_idx", "other"]
+
+SourceRefRole = Literal["impl", "definition", "init", "call", "op"]
+
+EdgeKind = Literal["data", "skip", "tied_weight", "state", "param"]
+
+SourceKind = Literal["preset", "hub", "local"]
+
+TaskArchetype = Literal["causal_lm", "encoder", "encoder_decoder", "vision", "vlm", "other"]
+
+TraceMode = Literal["meta_dynamic", "static_fallback"]
+
 
 class TensorSpec(BaseModel):
     tensor_id: str
@@ -70,7 +82,7 @@ class PortSpec(BaseModel):
 
 class QuantAuxTensor(BaseModel):
     name: str
-    role: Literal["scale", "scale_inv", "zero_point", "global_scale", "g_idx", "other"] = "other"
+    role: QuantAuxRole = "other"
     shape: list[int] = Field(default_factory=list)
     dtype: str = "unknown"
     byte_size: int = 0
@@ -107,7 +119,7 @@ class SourceRef(BaseModel):
     end_line: int
     col_start: int | None = None
     col_end: int | None = None
-    role: Literal["impl", "definition", "init", "call", "op"] = "op"
+    role: SourceRefRole = "op"
     symbol: str | None = None
 
 
@@ -180,7 +192,7 @@ class GraphEdge(BaseModel):
     is_boundary: bool = False
     tensor_id: str | None = None
     arg_name: str | None = None
-    kind: Literal["data", "skip", "tied_weight", "state", "param"] = "data"
+    kind: EdgeKind = "data"
     label: str | None = None
     shape: list[int] = Field(default_factory=list)
     sym_shape: list[str | int] = Field(default_factory=list)
@@ -233,11 +245,11 @@ class ValidationReport(BaseModel):
 class ModelMeta(BaseModel):
     id: str
     display_name: str
-    source_kind: Literal["preset", "hub", "local"] = "preset"
+    source_kind: SourceKind = "preset"
     architecture: str
     model_type: str
-    task_archetype: Literal["causal_lm", "encoder", "encoder_decoder", "vision", "vlm", "other"] = "causal_lm"
-    trace_mode: Literal["meta_dynamic", "static_fallback"] = "meta_dynamic"
+    task_archetype: TaskArchetype = "causal_lm"
+    trace_mode: TraceMode = "meta_dynamic"
     trace_warnings: list[str] = Field(default_factory=list)
     batch_size: int = 1
     seq_len: int = 16

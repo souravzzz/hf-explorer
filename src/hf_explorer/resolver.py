@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, NotRequired, TypedDict
 
 import torch
 import transformers
@@ -26,24 +26,37 @@ from .safetensors_meta import (
     load_hub_checkpoint_metadata,
     load_local_checkpoint_metadata,
 )
-from .schema import PresetSummary
+from .schema import PresetSummary, SourceKind, TaskArchetype
+
+
+class PresetSpec(TypedDict):
+    display_name: str
+    family: str
+    archetype: TaskArchetype
+    description: str
+    approx_params: str
+    highlights: list[str]
+    hub_repo: NotRequired[str | None]
+    config_class: str
+    model_class: str
+    config_kwargs: dict[str, Any]
 
 
 @dataclass
 class ResolvedModel:
     model_id: str
     display_name: str
-    source_kind: str  # "preset" | "hub" | "local"
+    source_kind: SourceKind
     config: Any
     model: torch.nn.Module
     architecture: str
-    task_archetype: str  # "causal_lm" | "encoder" | "encoder_decoder" | "vision" | "vlm" | "other"
+    task_archetype: TaskArchetype
     checkpoint_meta: CheckpointMetadata
 
 
 # Curated offline-capable presets spanning all 7 acceptance archetypes + classic/frontier models.
 # Realistic real-world config dimensions — instantiated on `meta` device with zero RAM!
-PRESETS: dict[str, dict[str, Any]] = {
+PRESETS: dict[str, PresetSpec] = {
     "llama-3-8b": {
         "display_name": "Llama 3 8B",
         "family": "llama",
@@ -272,7 +285,7 @@ def list_presets() -> list[PresetSummary]:
     return out
 
 
-def _detect_archetype(config: Any, model: torch.nn.Module) -> str:
+def _detect_archetype(config: Any, model: torch.nn.Module) -> TaskArchetype:
     cls_name = type(model).__name__.lower()
     if getattr(config, "is_encoder_decoder", False) or "seq2seq" in cls_name or "conditionalgeneration" in cls_name:
         if hasattr(config, "vision_config") or "vl" in cls_name:

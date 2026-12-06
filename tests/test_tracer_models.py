@@ -7,7 +7,6 @@ import pytest
 from hf_explorer.resolver import list_presets
 from hf_explorer.tracer import trace_model
 
-
 PRESET_IDS = [p.id for p in list_presets()]
 
 

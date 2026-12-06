@@ -22,6 +22,7 @@ from ..resolver import extract_config_dtype
 from ..safetensors_meta import CheckpointMetadata, normalize_torch_dtype_str
 from ..schema import (
     DtypeSource,
+    EdgeKind,
     GraphEdge,
     GraphNode,
     LineAnnotation,
@@ -30,12 +31,16 @@ from ..schema import (
     NodeMetrics,
     PortSpec,
     SemanticFamily,
+    SourceKind,
+    TaskArchetype,
     TensorSpec,
+    TraceMode,
     VisualShape,
 )
 from .meta_tracer import RawTrace, TracedModuleEvent
 from .metrics import (
     collect_direct_parameters,
+    conv1d_linear_dims,
     estimate_leaf_metrics,
     estimate_op_metrics,
     eval_concrete_shape,
@@ -44,7 +49,6 @@ from .metrics import (
     solve_symbolic_shape_dual,
 )
 from .source_mapper import SourceMapper
-
 
 # Low-level tensor ops considered "plumbing" (bridged over in Clean View, shown in Raw Ops mode)
 _PLUMBING_OPS = {
@@ -333,23 +337,26 @@ def _classify_module(
         return "LM Head", subtitle, badges, family, "box", None, False, False
 
     # 4. Linear / Conv1D
-    if isinstance(mod, torch.nn.Linear) or cls_low == "conv1d":
+    if isinstance(mod, torch.nn.Linear):
         family = "linear"
-        in_f = getattr(mod, "in_features", None) or getattr(mod, "nx", None)
-        out_f = getattr(mod, "out_features", None) or getattr(mod, "nf", None)
-        if in_f is not None and out_f is not None:
-            subtitle = f"{_fmt_k(int(in_f))} → {_fmt_k(int(out_f))}"
+        subtitle = f"{_fmt_k(int(mod.in_features))} → {_fmt_k(int(mod.out_features))}"
+        return label, subtitle, badges, family, "box", None, False, False
+    if (conv1d_dims := conv1d_linear_dims(mod)) is not None:
+        family = "linear"
+        in_f, out_f = conv1d_dims
+        subtitle = f"{_fmt_k(in_f)} → {_fmt_k(out_f)}"
         return label, subtitle, badges, family, "box", None, False, False
 
     # 5. Norms
     if isinstance(mod, (torch.nn.LayerNorm, torch.nn.RMSNorm)) or "norm" in cls_low:
         family = "norm"
         norm_shape = getattr(mod, "normalized_shape", None)
+        weight = getattr(mod, "weight", None)
         if norm_shape:
             dim = norm_shape[-1] if isinstance(norm_shape, (tuple, list)) else norm_shape
             subtitle = f"D {dim}"
-        elif hasattr(mod, "weight") and mod.weight is not None and mod.weight.ndim >= 1:
-            subtitle = f"D {mod.weight.shape[-1]}"
+        elif isinstance(weight, torch.Tensor) and weight.ndim >= 1:
+            subtitle = f"D {weight.shape[-1]}"
         return label, subtitle, badges, family, "box", None, False, False
 
     # 6. Activations
@@ -374,7 +381,7 @@ def _classify_module(
         elif layer_type == "sliding_attention":
             label = "LocalLayer"
             badges.append("Sliding Attn")
-        if hasattr(mod, "mlp") and "moe" not in _strip_family_prefix(type(getattr(mod, "mlp")).__name__).lower() and "ergo" in raw_cls_low:
+        if hasattr(mod, "mlp") and "moe" not in _strip_family_prefix(type(mod.mlp).__name__).lower() and "ergo" in raw_cls_low:
             label = "DenseLayer"
             badges.append("Dense MLP")
         if hasattr(mod, "ple_layer") or hasattr(mod, "engram"):
@@ -414,7 +421,7 @@ def _classify_module(
             badges.append("Cross")
         elif getattr(text_cfg, "kv_lora_rank", None):
             glyph = "mla"
-            badges.append(f"MLA r={getattr(text_cfg, 'kv_lora_rank')}")
+            badges.append(f"MLA r={text_cfg.kv_lora_rank}")
             if heads:
                 badges.append(f"{heads}H")
             d_qk = int(getattr(text_cfg, "qk_nope_head_dim", 0) or 0) + int(getattr(text_cfg, "qk_rope_head_dim", 0) or 0)
@@ -655,15 +662,25 @@ def _summarize_weight_dtypes(nodes_by_id: dict[str, GraphNode], root_children: l
     return f"Mixed ({', '.join(parts)})", best_source
 
 
+def _indexed_module_prefix(node: GraphNode | None) -> str | None:
+    """Return the parent module-path prefix if `node` is an indexed module (e.g. `layers.0` -> `layers`)."""
+    if node is None or node.kind != "module" or not node.module_path:
+        return None
+    parts = node.module_path.split(".")
+    if not parts[-1].isdigit():
+        return None
+    return ".".join(parts[:-1])
+
+
 def lift_trace_to_ir(
     trace: RawTrace,
     model: torch.nn.Module,
     config: Any,
     model_id: str,
     display_name: str,
-    source_kind: str,
-    task_archetype: str,
-    trace_mode: str,
+    source_kind: SourceKind,
+    task_archetype: TaskArchetype,
+    trace_mode: TraceMode,
     source_mapper: SourceMapper,
     ckpt_meta: CheckpointMetadata,
     batch_size: int = 1,
@@ -831,7 +848,7 @@ def lift_trace_to_ir(
         torch.nn.Conv2d,
     )
     op_redirect: dict[str, str] = {}
-    param_node_edges: list[tuple[str, str, str, list[int], str]] = []  # (param_nid, op_nid, param_name, shape, dtype)
+    param_node_edges: list[tuple[str, str, TensorSpec]] = []  # (param_nid, op_nid, param_spec)
 
     for op in trace.ops:
         parent_ev = mod_events_by_id.get(op.parent_event_id) if op.parent_event_id else None
@@ -963,11 +980,12 @@ def lift_trace_to_ir(
                 p_refs = list(refs)
                 if not p_refs and op.parent_event_id and op.parent_event_id in nodes_by_id:
                     p_refs = list(nodes_by_id[op.parent_event_id].source_refs[:1])
+                p_sym_shape: list[str | int] = list(p_in.shape)
                 p_spec = TensorSpec(
                     tensor_id=f"param_t_{p_nid}",
                     name=short_p,
                     shape=list(p_in.shape),
-                    sym_shape=list(p_in.shape),
+                    sym_shape=p_sym_shape,
                     dtype=p_in.dtype,
                 )
                 p_node = GraphNode(
@@ -989,7 +1007,9 @@ def lift_trace_to_ir(
                     ch.insert(idx, p_nid)
                 else:
                     root_children.insert(max(0, len(root_children) - 1), p_nid)
-            param_node_edges.append((p_nid, op.event_id, short_p, list(p_in.shape), p_in.dtype))
+            else:
+                p_spec = nodes_by_id[p_nid].outputs[0]
+            param_node_edges.append((p_nid, op.event_id, p_spec))
 
     # 4. Create Output I/O node(s)
     primary_out_names = ("logits", "last_hidden_state", "pooler_output", "prediction_logits")
@@ -1019,7 +1039,7 @@ def lift_trace_to_ir(
 
     # 5. Unwrap trivial top-level backbone wrapper (e.g. `model`, `transformer`, `bert`)
     backbone_names = {"model", "transformer", "bert", "roberta", "gpt_neox"}
-    for bname in list(backbone_names):
+    for bname in backbone_names:
         if bname in nodes_by_id and nodes_by_id[bname].parent_id is None and len(nodes_by_id[bname].children) >= 2:
             bnode = nodes_by_id[bname]
             idx = root_children.index(bname)
@@ -1044,28 +1064,15 @@ def lift_trace_to_ir(
         repeat_counter = 0
         while i < m:
             cid = children_list[i]
-            n = nodes_by_id.get(cid)
-            is_indexed = bool(
-                n and n.kind == "module" and (n.module_path or "").split(".")[-1].isdigit()
-            )
-            if not is_indexed:
+            prefix = _indexed_module_prefix(nodes_by_id.get(cid))
+            if prefix is None:
                 new_children.append(cid)
                 i += 1
                 continue
 
-            prefix = ".".join((n.module_path or "").split(".")[:-1])
             j = i + 1
-            while j < m:
-                nj = nodes_by_id.get(children_list[j])
-                if (
-                    nj
-                    and nj.kind == "module"
-                    and (nj.module_path or "").split(".")[-1].isdigit()
-                    and ".".join((nj.module_path or "").split(".")[:-1]) == prefix
-                ):
-                    j += 1
-                else:
-                    break
+            while j < m and _indexed_module_prefix(nodes_by_id.get(children_list[j])) == prefix:
+                j += 1
 
             run = children_list[i:j]
             if len(run) < 2:
@@ -1204,7 +1211,7 @@ def lift_trace_to_ir(
         src: str,
         dst: str,
         tensor_id: str | None,
-        kind: str = "data",
+        kind: EdgeKind = "data",
         label: str | None = None,
         spec: TensorSpec | None = None,
         source_port: str | None = None,
@@ -1231,7 +1238,7 @@ def lift_trace_to_ir(
             is_boundary=is_boundary,
             tensor_id=tensor_id,
             arg_name=arg_name,
-            kind=kind,  # type: ignore[arg-type]
+            kind=kind,
             label=label,
             shape=list(spec.shape) if spec else [],
             sym_shape=list(spec.sym_shape) if spec else [],
@@ -1241,10 +1248,9 @@ def lift_trace_to_ir(
         return e
 
     # Add explicit param -> op edges first
-    for p_nid, op_nid, pname, pshape, pdtype in param_node_edges:
+    for p_nid, op_nid, p_spec in param_node_edges:
         if p_nid in nodes_by_id and op_nid in nodes_by_id:
-            sp = TensorSpec(tensor_id=f"param_t_{p_nid}", name=pname, shape=pshape, sym_shape=pshape, dtype=pdtype)
-            add_edge(p_nid, op_nid, sp.tensor_id, kind="param", label=pname, spec=sp, arg_name=pname)
+            add_edge(p_nid, op_nid, p_spec.tensor_id, kind="param", label=p_spec.name, spec=p_spec, arg_name=p_spec.name)
 
     # Map tensor_id -> ALL candidate producer node_ids
     tensor_to_producers: dict[str, list[str]] = defaultdict(list)
@@ -1290,7 +1296,7 @@ def lift_trace_to_ir(
         for sp in n.inputs:
             src_same = pick_best_producer(sp.tensor_id, nid, prefer_same_parent_only=True)
             if src_same is not None:
-                ekind = "skip" if (n.family == "residual" and n.glyph == "add" and len(n.inputs) >= 2) else "data"
+                ekind: EdgeKind = "skip" if (n.family == "residual" and n.glyph == "add" and len(n.inputs) >= 2) else "data"
                 aname = arg_map.get(sp.tensor_id) or sp.name
                 add_edge(src_same, nid, sp.tensor_id, kind=ekind, spec=sp, arg_name=aname)
                 continue
@@ -1302,9 +1308,9 @@ def lift_trace_to_ir(
             else:
                 src_any = pick_best_producer(sp.tensor_id, nid, prefer_same_parent_only=False)
                 if src_any is not None:
-                    ekind = "skip" if (n.family == "residual" and n.glyph == "add" and len(n.inputs) >= 2) else "data"
+                    ekind_any: EdgeKind = "skip" if (n.family == "residual" and n.glyph == "add" and len(n.inputs) >= 2) else "data"
                     aname = arg_map.get(sp.tensor_id) or sp.name
-                    add_edge(src_any, nid, sp.tensor_id, kind=ekind, spec=sp, arg_name=aname)
+                    add_edge(src_any, nid, sp.tensor_id, kind=ekind_any, spec=sp, arg_name=aname)
 
     # Propagate external_needed_inputs upward so nested containers also expose ports cleanly!
     # Process deepest containers first.
@@ -1363,13 +1369,11 @@ def lift_trace_to_ir(
                 return [cur]
         return []
 
-    # Build quick incoming/outgoing maps among direct siblings for plumbing traversal
     for cid in container_ids:
         cnode = nodes_by_id[cid]
         child_ids = [ch for ch in cnode.children if ch in nodes_by_id]
         if not child_ids:
             continue
-        child_set = set(child_ids)
 
         # --- INPUT PORTS ---
         in_port_by_tid: dict[str, PortSpec] = {}
@@ -1840,11 +1844,11 @@ def lift_trace_to_ir(
     meta = ModelMeta(
         id=model_id,
         display_name=display_name,
-        source_kind=source_kind,  # type: ignore[arg-type]
+        source_kind=source_kind,
         architecture=type(model).__name__,
         model_type=str(getattr(config, "model_type", "unknown")),
-        task_archetype=task_archetype,  # type: ignore[arg-type]
-        trace_mode=trace_mode,  # type: ignore[arg-type]
+        task_archetype=task_archetype,
+        trace_mode=trace_mode,
         trace_warnings=list(trace.warnings),
         batch_size=batch_size,
         seq_len=seq_len,

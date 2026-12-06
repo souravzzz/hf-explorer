@@ -27,7 +27,7 @@ import httpx
 from huggingface_hub import hf_hub_url
 from huggingface_hub.utils import build_hf_headers
 
-from .schema import CheckpointSummary, DtypeSource, QuantAuxTensor
+from .schema import CheckpointSummary, DtypeSource, QuantAuxRole, QuantAuxTensor
 
 CACHE_DIR = Path.home() / ".cache" / "hf-explorer" / "safetensors-meta"
 
@@ -133,6 +133,37 @@ class TensorMeta:
     shard: str
 
 
+@dataclass(frozen=True)
+class QuantRule:
+    quant_method: str
+    logical_dtype: str
+    storage_dtype: str
+    bits: float
+    pack_factor: int
+    group_size: int | None
+    scale_bits: float
+    zero_bits: float
+    group_name: str | None = None
+    weight_block_size: list[int] | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "quant_method": self.quant_method,
+            "logical_dtype": self.logical_dtype,
+            "storage_dtype": self.storage_dtype,
+            "bits": self.bits,
+            "pack_factor": self.pack_factor,
+            "group_size": self.group_size,
+            "scale_bits": self.scale_bits,
+            "zero_bits": self.zero_bits,
+        }
+        if self.group_name is not None:
+            out["group_name"] = self.group_name
+        if self.weight_block_size is not None:
+            out["weight_block_size"] = list(self.weight_block_size)
+        return out
+
+
 @dataclass
 class ResolvedParamStorage:
     logical_dtype: str
@@ -218,17 +249,17 @@ class CheckpointMetadata:
         bases.extend(_candidate_prefixes(param_name))
 
         for base in bases:
-            stem = base[: -len(".weight")] if base.endswith(".weight") else base
+            stem = base.removesuffix(".weight")
             if stem.endswith("_blocks"):
-                stem = stem[: -len("_blocks")]
+                stem = stem.removesuffix("_blocks")
             elif stem.endswith("_packed"):
-                stem = stem[: -len("_packed")]
+                stem = stem.removesuffix("_packed")
             elif stem.endswith(".weight_packed"):
-                stem = stem[: -len(".weight_packed")]
+                stem = stem.removesuffix(".weight_packed")
             elif stem.endswith(".qweight"):
-                stem = stem[: -len(".qweight")]
+                stem = stem.removesuffix(".qweight")
 
-            aux_candidates: list[tuple[str, str]] = [
+            aux_candidates: list[tuple[str, QuantAuxRole]] = [
                 (f"{stem}_scales", "scale"),
                 (f"{stem}.scales", "scale"),
                 (f"{stem}.weight_scale", "scale"),
@@ -255,7 +286,7 @@ class CheckpointMetadata:
                     found.append(
                         QuantAuxTensor(
                             name=tmeta.name,
-                            role=role,  # type: ignore[arg-type]
+                            role=role,
                             shape=list(tmeta.shape),
                             dtype=tmeta.dtype,
                             byte_size=tmeta.byte_size,
@@ -310,7 +341,7 @@ def _extract_quant_rule_for_param(
     param_name: str,
     logical_shape: list[int],
     quant_cfg: dict[str, Any] | None,
-) -> dict[str, Any] | None:
+) -> QuantRule | None:
     """Determine if `quant_cfg` quantizes this specific parameter, and return its rule."""
     if not quant_cfg or not isinstance(quant_cfg, dict):
         return None
@@ -387,44 +418,44 @@ def _extract_quant_rule_for_param(
                     storage_dt = "U8" if bits <= 8 else "I32"
                     pack = max(1, int((storage_dtype_bytes(storage_dt) * 8) // bits))
                     scale_bits = 16.0
-                return {
-                    "quant_method": f"compressed-tensors:{ldtype}",
-                    "logical_dtype": ldtype,
-                    "storage_dtype": storage_dt,
-                    "bits": float(bits),
-                    "pack_factor": pack,
-                    "group_size": int(group_size) if isinstance(group_size, int) and group_size > 0 else None,
-                    "scale_bits": scale_bits,
-                    "zero_bits": 0.0 if symmetric else float(bits),
-                    "group_name": gname,
-                }
+                return QuantRule(
+                    quant_method=f"compressed-tensors:{ldtype}",
+                    logical_dtype=ldtype,
+                    storage_dtype=storage_dt,
+                    bits=float(bits),
+                    pack_factor=pack,
+                    group_size=int(group_size) if isinstance(group_size, int) and group_size > 0 else None,
+                    scale_bits=scale_bits,
+                    zero_bits=0.0 if symmetric else float(bits),
+                    group_name=gname,
+                )
         return None
 
     # MXFP4 (e.g. OpenAI gpt-oss / HF Mxfp4Config)
     if method == "mxfp4":
-        return {
-            "quant_method": "mxfp4",
-            "logical_dtype": "mxfp4",
-            "storage_dtype": "U8",
-            "bits": 4.0,
-            "pack_factor": 2,
-            "group_size": int(quant_cfg.get("group_size") or 32),
-            "scale_bits": 8.0,  # E8M0 U8 scale per 32 elements
-            "zero_bits": 0.0,
-        }
+        return QuantRule(
+            quant_method="mxfp4",
+            logical_dtype="mxfp4",
+            storage_dtype="U8",
+            bits=4.0,
+            pack_factor=2,
+            group_size=int(quant_cfg.get("group_size") or 32),
+            scale_bits=8.0,  # E8M0 U8 scale per 32 elements
+            zero_bits=0.0,
+        )
 
     # NVFP4 / FP4 / ModelOpt FP4
     if method in ("fp4", "nvfp4", "modelopt") and ("fp4" in str(quant_cfg).lower() or method in ("fp4", "nvfp4")):
-        return {
-            "quant_method": method,
-            "logical_dtype": "nvfp4" if "nvfp4" in str(quant_cfg).lower() or method == "nvfp4" else "fp4",
-            "storage_dtype": "U8",
-            "bits": 4.0,
-            "pack_factor": 2,
-            "group_size": int(quant_cfg.get("group_size") or 16),
-            "scale_bits": 8.0,  # FP8_E4M3 per 16 elements
-            "zero_bits": 0.0,
-        }
+        return QuantRule(
+            quant_method=method,
+            logical_dtype="nvfp4" if "nvfp4" in str(quant_cfg).lower() or method == "nvfp4" else "fp4",
+            storage_dtype="U8",
+            bits=4.0,
+            pack_factor=2,
+            group_size=int(quant_cfg.get("group_size") or 16),
+            scale_bits=8.0,  # FP8_E4M3 per 16 elements
+            zero_bits=0.0,
+        )
 
     # Fine-grained / FBGEMM / generic FP8 (DeepSeek-V3, Qwen3-FP8, Llama-FP8)
     if method in ("fp8", "finegrained_fp8", "fbgemm_fp8", "fp_quant"):
@@ -432,17 +463,17 @@ def _extract_quant_rule_for_param(
         block_elems = None
         if isinstance(block_size, (list, tuple)) and len(block_size) == 2:
             block_elems = int(block_size[0]) * int(block_size[1])
-        return {
-            "quant_method": method,
-            "logical_dtype": "fp8_e4m3",
-            "storage_dtype": "F8_E4M3",
-            "bits": 8.0,
-            "pack_factor": 1,
-            "group_size": block_elems,
-            "scale_bits": 32.0 if block_elems else 0.0,
-            "zero_bits": 0.0,
-            "weight_block_size": list(block_size) if isinstance(block_size, (list, tuple)) else None,
-        }
+        return QuantRule(
+            quant_method=method,
+            logical_dtype="fp8_e4m3",
+            storage_dtype="F8_E4M3",
+            bits=8.0,
+            pack_factor=1,
+            group_size=block_elems,
+            scale_bits=32.0 if block_elems else 0.0,
+            zero_bits=0.0,
+            weight_block_size=[int(x) for x in block_size] if isinstance(block_size, (list, tuple)) else None,
+        )
 
     # GPTQ / AWQ / Marlin (packed INT4/INT8 in I32)
     if method in ("gptq", "awq", "gptq_marlin", "awq_marlin"):
@@ -450,42 +481,42 @@ def _extract_quant_rule_for_param(
         group_size = int(quant_cfg.get("group_size") or 128)
         sym = bool(quant_cfg.get("sym", method == "gptq"))
         pack = max(1, 32 // bits)
-        return {
-            "quant_method": method,
-            "logical_dtype": f"int{bits}",
-            "storage_dtype": "I32",
-            "bits": float(bits),
-            "pack_factor": pack,
-            "group_size": group_size if group_size > 0 else None,
-            "scale_bits": 16.0,
-            "zero_bits": 0.0 if sym else float(bits),
-        }
+        return QuantRule(
+            quant_method=method,
+            logical_dtype=f"int{bits}",
+            storage_dtype="I32",
+            bits=float(bits),
+            pack_factor=pack,
+            group_size=group_size if group_size > 0 else None,
+            scale_bits=16.0,
+            zero_bits=0.0 if sym else float(bits),
+        )
 
     # BitsAndBytes 4-bit / 8-bit
     if method == "bitsandbytes":
         if quant_cfg.get("load_in_4bit"):
             qtype = str(quant_cfg.get("bnb_4bit_quant_type") or "nf4").lower()
-            return {
-                "quant_method": "bitsandbytes",
-                "logical_dtype": qtype,
-                "storage_dtype": "U8",
-                "bits": 4.0,
-                "pack_factor": 2,
-                "group_size": 64,
-                "scale_bits": 8.0 if quant_cfg.get("bnb_4bit_use_double_quant") else 32.0,
-                "zero_bits": 0.0,
-            }
+            return QuantRule(
+                quant_method="bitsandbytes",
+                logical_dtype=qtype,
+                storage_dtype="U8",
+                bits=4.0,
+                pack_factor=2,
+                group_size=64,
+                scale_bits=8.0 if quant_cfg.get("bnb_4bit_use_double_quant") else 32.0,
+                zero_bits=0.0,
+            )
         if quant_cfg.get("load_in_8bit"):
-            return {
-                "quant_method": "bitsandbytes",
-                "logical_dtype": "int8",
-                "storage_dtype": "I8",
-                "bits": 8.0,
-                "pack_factor": 1,
-                "group_size": None,
-                "scale_bits": 0.0,
-                "zero_bits": 0.0,
-            }
+            return QuantRule(
+                quant_method="bitsandbytes",
+                logical_dtype="int8",
+                storage_dtype="I8",
+                bits=8.0,
+                pack_factor=1,
+                group_size=None,
+                scale_bits=0.0,
+                zero_bits=0.0,
+            )
 
     # Skip embeddings/lm_head by default if not explicitly matched above
     if leaf in ("embed_tokens", "lm_head"):
@@ -524,16 +555,16 @@ def resolve_param_storage(
         pack_factor = 1
         if storage_numel > 0 and num_params > storage_numel and num_params % storage_numel == 0:
             pack_factor = num_params // storage_numel
-        elif q_rule and match_tag != "direct" and q_rule["pack_factor"] > 1:
-            pack_factor = int(q_rule["pack_factor"])
+        elif q_rule is not None and match_tag != "direct" and q_rule.pack_factor > 1:
+            pack_factor = q_rule.pack_factor
 
         bits_per_elem = (s_elem_bytes * 8.0) / float(pack_factor)
 
         # Determine logical dtype from quant_rule + header clues
-        if q_rule and (pack_factor > 1 or storage_dtype in ("U8", "I32", "U32", "F8_E4M3", "F8_E5M2", "I8")):
-            logical_dtype = str(q_rule["logical_dtype"])
-            quant_method = str(q_rule["quant_method"])
-            group_size = q_rule.get("group_size")
+        if q_rule is not None and (pack_factor > 1 or storage_dtype in ("U8", "I32", "U32", "F8_E4M3", "F8_E5M2", "I8")):
+            logical_dtype = q_rule.logical_dtype
+            quant_method = q_rule.quant_method
+            group_size = q_rule.group_size
         elif pack_factor == 2 and storage_dtype == "U8":
             # Sub-byte 4-bit packed in U8 even without quant_config
             has_e8m0_scales = any(a.dtype == "U8" and a.role == "scale" for a in aux_tensors)
@@ -560,8 +591,8 @@ def resolve_param_storage(
             group_size = None
         else:
             logical_dtype = STORAGE_TO_LOGICAL_DTYPE.get(storage_dtype, storage_dtype.lower())
-            quant_method = q_rule["quant_method"] if (q_rule and storage_dtype in ("F8_E4M3", "F8_E5M2")) else None
-            group_size = q_rule.get("group_size") if quant_method else None
+            quant_method = None
+            group_size = None
 
         # Infer group_size from scale tensor if not known yet
         if group_size is None and num_params > 0:
@@ -594,37 +625,37 @@ def resolve_param_storage(
             quant_meta={
                 "match_tag": match_tag,
                 "primary_tensor": tmeta.name,
-                **({} if not q_rule else {"rule": q_rule}),
+                **({} if q_rule is None else {"rule": q_rule.to_dict()}),
             },
         )
 
     # Case 2: No safetensors header for this param, but quantization_config specifies packing/dtype!
     if q_rule is not None:
-        pack = int(q_rule["pack_factor"])
-        bits = float(q_rule["bits"])
-        storage_dtype = str(q_rule["storage_dtype"])
+        pack = q_rule.pack_factor
+        bits = q_rule.bits
+        storage_dtype = q_rule.storage_dtype
         storage_shape = list(logical_shape)
         if pack > 1 and storage_shape and storage_shape[-1] % pack == 0:
             storage_shape[-1] = storage_shape[-1] // pack
-        primary_bytes = int(math.ceil(num_params * bits / 8.0))
-        group_size = q_rule.get("group_size")
-        scale_bits = float(q_rule.get("scale_bits") or 0.0)
-        zero_bits = float(q_rule.get("zero_bits") or 0.0)
+        primary_bytes = math.ceil(num_params * bits / 8.0)
+        group_size = q_rule.group_size
+        scale_bits = q_rule.scale_bits
+        zero_bits = q_rule.zero_bits
         aux_bytes = 0
         if group_size and group_size > 0 and (scale_bits > 0 or zero_bits > 0):
             num_groups = math.ceil(num_params / float(group_size))
-            aux_bytes = int(math.ceil(num_groups * (scale_bits + zero_bits) / 8.0))
+            aux_bytes = math.ceil(num_groups * (scale_bits + zero_bits) / 8.0)
         total_bytes = primary_bytes + aux_bytes
         eff_bits = (total_bytes * 8.0 / num_params) if num_params > 0 else bits
         return ResolvedParamStorage(
-            logical_dtype=str(q_rule["logical_dtype"]),
+            logical_dtype=q_rule.logical_dtype,
             storage_dtype=storage_dtype,
             storage_shape=storage_shape,
             pack_factor=pack,
             bits_per_elem=bits,
             effective_bits_per_elem=round(eff_bits, 4),
             group_size=group_size,
-            quant_method=str(q_rule["quant_method"]),
+            quant_method=q_rule.quant_method,
             dtype_source="quant_config",
             checkpoint_dtype=None,
             shard=shard,
@@ -632,7 +663,7 @@ def resolve_param_storage(
             aux_bytes=aux_bytes,
             total_bytes=total_bytes,
             aux_tensors=[],
-            quant_meta={"rule": q_rule},
+            quant_meta={"rule": q_rule.to_dict()},
         )
 
     # Case 3: Unquantized parameter -> use config_dtype if declared, else meta_dtype

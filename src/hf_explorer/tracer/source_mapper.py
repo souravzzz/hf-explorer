@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from ..schema import SourceFile, SourceRef
+from ..schema import SourceFile, SourceRef, SourceRefRole
 
 
 @dataclass
@@ -142,12 +142,8 @@ class SourceMapper:
                 "utils/doc.py",
                 "generation/utils.py",
             )
-            if any(norm.endswith(s) for s in skip_names):
-                return False
-            return True
-        if "modeling_" in Path(norm).name:
-            return True
-        return False
+            return not any(norm.endswith(s) for s in skip_names)
+        return "modeling_" in Path(norm).name
 
     def get_module_refs(self, module: Any) -> list[SourceRef]:
         cls = type(module)
@@ -205,7 +201,7 @@ class SourceMapper:
                 pass
         return refs
 
-    def capture_callsite_refs(self, role: str = "op", max_depth: int = 32) -> list[SourceRef]:
+    def capture_callsite_refs(self, role: SourceRefRole = "op", max_depth: int = 32) -> list[SourceRef]:
         """Walk the live Python stack and return ordered HF frames: [innermost impl/op, ..., primary caller]."""
         frame = sys._getframe(2)
         depth = 0
@@ -226,6 +222,7 @@ class SourceMapper:
                         col_s, col_e = _frame_col_span(frame)
                         is_first = len(refs) == 0
                         is_prim = fid == self.primary_file_id
+                        ref_role: SourceRefRole
                         if is_first:
                             ref_role = role if is_prim else "impl"
                         else:
@@ -237,7 +234,7 @@ class SourceMapper:
                                 end_line=ln,
                                 col_start=col_s,
                                 col_end=col_e,
-                                role=ref_role,  # type: ignore[arg-type]
+                                role=ref_role,
                                 symbol=frame.f_code.co_name,
                             )
                         )
@@ -254,7 +251,7 @@ class SourceMapper:
             refs = refs[:2] + refs[-2:]
         return refs
 
-    def capture_callsite_ref(self, role: str = "op", max_depth: int = 32) -> SourceRef | None:
+    def capture_callsite_ref(self, role: SourceRefRole = "op", max_depth: int = 32) -> SourceRef | None:
         refs = self.capture_callsite_refs(role=role, max_depth=max_depth)
         return refs[0] if refs else None
 

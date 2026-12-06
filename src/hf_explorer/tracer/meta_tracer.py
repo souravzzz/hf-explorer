@@ -85,15 +85,10 @@ def _extract_tensors(obj: Any, prefix: str = "") -> list[tuple[str, torch.Tensor
     elif isinstance(obj, (list, tuple)):
         for i, item in enumerate(obj):
             out.extend(_extract_tensors(item, f"{prefix}[{i}]" if prefix else str(i)))
-    elif isinstance(obj, dict):
+    elif isinstance(obj, dict) or (hasattr(obj, "to_tuple") and callable(obj.to_tuple) and hasattr(obj, "items")):
         for k, v in obj.items():
             key = f"{prefix}.{k}" if prefix else str(k)
             out.extend(_extract_tensors(v, key))
-    elif hasattr(obj, "to_tuple") and callable(getattr(obj, "to_tuple")):
-        if hasattr(obj, "items"):
-            for k, v in obj.items():
-                key = f"{prefix}.{k}" if prefix else str(k)
-                out.extend(_extract_tensors(v, key))
     return out
 
 
@@ -230,7 +225,13 @@ class _MetaTraceMode(TorchFunctionMode):
             attrs["args"] = scalars
         return attrs
 
-    def __torch_function__(self, func, types, args=(), kwargs=None):
+    def __torch_function__(
+        self,
+        func: Any,
+        types: tuple[type[Any], ...],
+        args: tuple[Any, ...] = (),
+        kwargs: dict[str, Any] | None = None,
+    ) -> Any:
         kwargs = kwargs or {}
         if self._in_hook:
             return func(*args, **kwargs)
@@ -245,7 +246,7 @@ class _MetaTraceMode(TorchFunctionMode):
 
         if has_meta:
             if raw_name == "nonzero" or func is torch.nonzero:
-                inp = args[0]
+                inp = args[0] if args else kwargs.get("input")
                 as_tuple = bool(kwargs.get("as_tuple", False))
                 ndim = max(1, inp.ndim) if isinstance(inp, torch.Tensor) else 1
                 if as_tuple:
@@ -260,7 +261,7 @@ class _MetaTraceMode(TorchFunctionMode):
             if raw_name == "item":
                 return 0
             if raw_name == "tolist":
-                inp = args[0]
+                inp = args[0] if args else None
                 if isinstance(inp, torch.Tensor) and inp.ndim == 0:
                     return 0
                 return [0]
@@ -274,7 +275,11 @@ class _MetaTraceMode(TorchFunctionMode):
                 if ret_inv or ret_cnt:
                     parts = [res]
                     if ret_inv:
-                        parts.append(torch.zeros_like(args[0], dtype=torch.long, device="meta"))
+                        inp = args[0] if args else kwargs.get("input")
+                        if isinstance(inp, torch.Tensor):
+                            parts.append(torch.zeros_like(inp, dtype=torch.long, device="meta"))
+                        else:
+                            parts.append(torch.zeros((1,), dtype=torch.long, device="meta"))
                     if ret_cnt:
                         parts.append(torch.ones((1,), dtype=torch.long, device="meta"))
                     return tuple(parts)
@@ -285,7 +290,7 @@ class _MetaTraceMode(TorchFunctionMode):
                 return torch.empty((minlength,), dtype=torch.long, device="meta")
 
             if raw_name == "cpu":
-                inp = args[0]
+                inp = args[0] if args else None
                 if isinstance(inp, torch.Tensor) and inp.numel() <= 1024:
                     return torch.zeros(inp.shape, dtype=inp.dtype, device="cpu")
                 return inp
