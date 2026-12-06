@@ -786,6 +786,7 @@ def lift_trace_to_ir(
             trace_seq=seq_len,
             act_dtype=act_dtype,
             is_cross_attention=is_cross,
+            module_path=ev.module_path,
         )
 
         arg_map: dict[str, str] = {}
@@ -1718,8 +1719,16 @@ def lift_trace_to_ir(
                 is_causal = cm.is_causal_attention
             if cn.kind in ("module", "repeat") or not own_handles_ops:
                 flops_tok += cm.flops_per_token
-            if cn.kind in ("module", "repeat") and len(gemms) < 8:
-                gemms.extend(cm.gemm_shapes[: max(0, 8 - len(gemms))])
+            if cn.kind in ("module", "repeat") and len(gemms) < 16:
+                for g in cm.gemm_shapes[: max(0, 16 - len(gemms))]:
+                    # Prefix with child container leaf name if child itself is a compound container
+                    # (e.g. `shared_expert.gate_proj` vs `self_attn.q_proj`) for disambiguation!
+                    if cn.children and g.name:
+                        c_leaf = (cn.module_path or cn.label).split(".")[-1]
+                        prefixed = g.name if g.name.startswith(f"{c_leaf}.") else f"{c_leaf}.{g.name}"
+                        gemms.append(g.model_copy(update={"name": prefixed}))
+                    else:
+                        gemms.append(g)
 
         mult = max(1, n.repeat_count)
         n.metrics = NodeMetrics(

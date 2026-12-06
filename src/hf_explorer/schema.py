@@ -112,6 +112,7 @@ class SourceRef(BaseModel):
 
 
 class GemmSpec(BaseModel):
+    name: str | None = None
     op: str
     m_expr: str  # e.g. "B*S", "B*S*8", "S"
     k: int

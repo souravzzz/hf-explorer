@@ -106,3 +106,14 @@ def test_periodic_group_folding_on_hybrid_models():
     qwen4 = trace_model("qwen4-35b-a3b", batch_size=1, seq_len=16, fetch_safetensors_meta=False)
     qwen4_repeats = [n for n in qwen4.nodes if n.kind == "repeat"]
     assert any(n.repeat_count == 10 for n in qwen4_repeats), f"Qwen4 repeats: {[(n.label, n.subtitle) for n in qwen4_repeats]}"
+
+
+def test_compound_gemm_specs_carry_layer_names():
+    ir = trace_model("llama-3-8b", batch_size=1, seq_len=16, fetch_safetensors_meta=False)
+    mlp = next(n for n in ir.nodes if n.label == "FeedForward")
+    names = [g.name for g in mlp.metrics.gemm_shapes]
+    assert set(names) >= {"gate_proj", "up_proj", "down_proj"}, f"Unexpected MLP GEMM names: {names}"
+
+    attn = next(n for n in ir.nodes if n.label == "SelfAttention")
+    attn_names = [g.name for g in attn.metrics.gemm_shapes]
+    assert set(attn_names) >= {"q_proj", "k_proj", "v_proj", "o_proj"}, f"Unexpected Attn GEMM names: {attn_names}"

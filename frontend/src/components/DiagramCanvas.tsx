@@ -42,11 +42,13 @@ interface DiagramCanvasProps {
   rawOps: boolean;
   overlay: OverlayMode;
   whatIf: WhatIfState;
+  disabled?: boolean;
   onSelectNode: (nodeId: string | null) => void;
   onSelectEdge: (edge: GraphEdge | null) => void;
   onJumpToNode: (nodeId: string) => void;
   onToggleExpand: (nodeId: string) => void;
   onCollapseContainer: (nodeId: string) => void;
+  onToggleCodePane: () => void;
   onExpandAll: () => void;
   onCollapseAll: () => void;
 }
@@ -102,7 +104,7 @@ function familyColors(family: GraphNode['family']): { fill: string; stroke: stri
   };
 }
 
-const ZOOM_STEPS = [0.35, 0.5, 0.67, 0.8, 1, 1.25, 1.5, 2];
+const SCALE_STEPS = [0.25, 0.35, 0.5, 0.67, 0.8, 1, 1.25, 1.5, 2, 2.5, 3, 4];
 
 export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
   ir,
@@ -113,11 +115,13 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
   rawOps,
   overlay,
   whatIf,
+  disabled = false,
   onSelectNode,
   onSelectEdge,
   onJumpToNode,
   onToggleExpand,
   onCollapseContainer,
+  onToggleCodePane,
   onExpandAll,
   onCollapseAll,
 }) => {
@@ -130,9 +134,21 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
   const [searchOpen, setSearchOpen] = useState<boolean>(false);
   const [searchQuery, setSearchQuery] = useState<string>('');
 
+  const [containerSize, setContainerSize] = useState<{ w: number; h: number }>({ w: 0, h: 0 });
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const anchorRef = useRef<{ id: string; top: number; scrollLeft: number } | null>(null);
+
+  // Track canvas container resizes (e.g. toggling Code pane or dragging splitter)
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const update = () => setContainerSize({ w: el.clientWidth, h: el.clientHeight });
+    update();
+    const ro = new ResizeObserver(update);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
 
   // Run Top-Down ELK layout whenever graph visibility or expansion changes
   useEffect(() => {
@@ -156,11 +172,11 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
     const el = scrollRef.current;
     if (!el || !layout) return;
     const pad = 40;
-    const availW = Math.max(240, el.clientWidth - pad);
-    const availH = Math.max(240, el.clientHeight - pad);
+    const availW = Math.max(240, (containerSize.w || el.clientWidth) - pad);
+    const availH = Math.max(240, (containerSize.h || el.clientHeight) - pad);
     const s = Math.min(1.15, availW / layout.width, availH / layout.height);
     setFitScale(Math.max(0.45, s));
-  }, [layout?.width, layout?.height]);
+  }, [layout?.width, layout?.height, containerSize.w, containerSize.h]);
 
   // Scroll anchoring after expand/collapse
   useLayoutEffect(() => {
@@ -194,18 +210,38 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
     centerNodeInView(selectedNodeId);
   }, [selectedNodeId, focusOrigin, layout, centerNodeInView]);
 
-  // Ctrl+wheel zoom
+  const stepZoomIn = useCallback(() => {
+    setZoom((z) => {
+      const curScale = fitScale * z;
+      const nextScale = SCALE_STEPS.find((s) => s > curScale + 0.02) ?? SCALE_STEPS[SCALE_STEPS.length - 1];
+      return nextScale / Math.max(0.1, fitScale);
+    });
+  }, [fitScale]);
+
+  const stepZoomOut = useCallback(() => {
+    setZoom((z) => {
+      const curScale = fitScale * z;
+      const nextScale = [...SCALE_STEPS].reverse().find((s) => s < curScale - 0.02) ?? SCALE_STEPS[0];
+      return nextScale / Math.max(0.1, fitScale);
+    });
+  }, [fitScale]);
+
+  // Ctrl+wheel zoom (bounded by effectiveScale in [0.25, 4.0])
   useEffect(() => {
     const el = scrollRef.current;
     if (!el) return;
     const onWheel = (e: WheelEvent) => {
+      if (disabled) return;
       if (!e.ctrlKey && !e.metaKey) return;
       e.preventDefault();
-      setZoom((z) => Math.max(0.35, Math.min(2.5, z * Math.exp(-e.deltaY * 0.008))));
+      setZoom((z) => {
+        const nextScale = Math.max(0.25, Math.min(4.0, fitScale * z * Math.exp(-e.deltaY * 0.008)));
+        return nextScale / Math.max(0.1, fitScale);
+      });
     };
     el.addEventListener('wheel', onWheel, { passive: false });
     return () => el.removeEventListener('wheel', onWheel);
-  }, []);
+  }, [fitScale, disabled]);
 
   const triggerToggleExpand = useCallback(
     (nodeId: string) => {
@@ -336,9 +372,10 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
     [layout, selectedNodeId, navGraph, onSelectNode, centerNodeInView]
   );
 
-  // Global keyboard handler (ignores input/textarea/select/CodeMirror focus)
+  // Global keyboard handler (ignores input/textarea/select/CodeMirror focus and disabled state)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (disabled) return;
       const target = e.target as HTMLElement | null;
       if (target) {
         const tag = target.tagName;
@@ -357,6 +394,11 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
         e.preventDefault();
         setSearchOpen(true);
         setTimeout(() => searchInputRef.current?.focus(), 0);
+        return;
+      }
+      if (k === 'c' || k === 'C') {
+        e.preventDefault();
+        onToggleCodePane();
         return;
       }
       if (k === 'Escape') {
@@ -421,14 +463,14 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
         }
         return;
       }
-      if (k === '+' || k === '=') {
+      if (k === '+' || k === '=' || e.code === 'NumpadAdd') {
         e.preventDefault();
-        setZoom((z) => ZOOM_STEPS.find((s) => s > z + 0.02) ?? 2);
+        stepZoomIn();
         return;
       }
-      if (k === '-') {
+      if (k === '-' || k === '_' || e.code === 'NumpadSubtract') {
         e.preventDefault();
-        setZoom((z) => [...ZOOM_STEPS].reverse().find((s) => s < z - 0.02) ?? 0.35);
+        stepZoomOut();
         return;
       }
       if (k === '0') {
@@ -439,6 +481,7 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
+    disabled,
     searchOpen,
     showValidationPanel,
     selectedNodeId,
@@ -448,8 +491,11 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
     onSelectNode,
     onSelectEdge,
     onCollapseContainer,
+    onToggleCodePane,
     triggerToggleExpand,
     centerNodeInView,
+    stepZoomIn,
+    stepZoomOut,
   ]);
 
   // Quick search results
@@ -707,9 +753,7 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
         >
           <button
             type="button"
-            onClick={() =>
-              setZoom((z) => [...ZOOM_STEPS].reverse().find((s) => s < z - 0.02) ?? 0.35)
-            }
+            onClick={stepZoomOut}
             className="p-1 rounded-full hover:bg-[var(--bg-subtle)]"
             title="Zoom out (−)"
           >
@@ -725,7 +769,7 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
           </button>
           <button
             type="button"
-            onClick={() => setZoom((z) => ZOOM_STEPS.find((s) => s > z + 0.02) ?? 2)}
+            onClick={stepZoomIn}
             className="p-1 rounded-full hover:bg-[var(--bg-subtle)]"
             title="Zoom in (+)"
           >
@@ -802,6 +846,8 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
         <span>Shift+Enter / ⌫: close</span>
         <span>·</span>
         <span>/: find</span>
+        <span>·</span>
+        <span>C: code</span>
         <span>·</span>
         <span>F: focus</span>
       </div>

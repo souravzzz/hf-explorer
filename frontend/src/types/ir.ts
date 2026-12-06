@@ -90,6 +90,7 @@ export interface SourceRef {
 }
 
 export interface GemmSpec {
+  name?: string | null;
   op: string;
   m_expr: string;
   k: number;

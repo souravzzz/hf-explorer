@@ -370,6 +370,7 @@ def estimate_leaf_metrics(
     trace_seq: int = 16,
     act_dtype: str = "bfloat16",
     is_cross_attention: bool = False,
+    module_path: str | None = None,
 ) -> NodeMetrics:
     """Compute HW-independent parameter, byte, op-derived FLOPs, KV/state, and GEMM metrics."""
     # Owned storage (deduplicated for tied weights)
@@ -397,6 +398,8 @@ def estimate_leaf_metrics(
     moe_top_k = 0
     gemm_shapes: list[GemmSpec] = []
 
+    leaf_name = module_path.split(".")[-1] if module_path else None
+
     if mod is not None and isinstance(mod, torch.nn.Embedding):
         # Embedding lookup: 0 FLOPs, reads 1 row (embedding_dim) per token
         flops_per_token = 0.0
@@ -411,6 +414,7 @@ def estimate_leaf_metrics(
         p_w = next((p for p in params if p.name.endswith(".weight")), None)
         gemm_shapes.append(
             GemmSpec(
+                name=leaf_name,
                 op="linear",
                 m_expr="B*S",
                 k=in_f,
@@ -426,6 +430,7 @@ def estimate_leaf_metrics(
         p_w = next((p for p in params if p.name.endswith(".weight")), None)
         gemm_shapes.append(
             GemmSpec(
+                name=leaf_name,
                 op="conv1d_linear",
                 m_expr="B*S",
                 k=in_f,
@@ -454,9 +459,11 @@ def estimate_leaf_metrics(
             if len(p.shape) == 3 and p.shape[0] == n_exp_i:
                 out_dim, in_dim = p.shape[1], p.shape[2]
                 gemm_flops += float(2 * top_k_i * out_dim * in_dim)
+                pname = p.name.split(".")[-1]
                 gemm_shapes.append(
                     GemmSpec(
-                        op=f"grouped_mm ({p.name.split('.')[-1]})",
+                        name=f"{leaf_name}.{pname}" if leaf_name else pname,
+                        op="grouped_mm",
                         m_expr=f"B*S*{top_k_i}",
                         k=in_dim,
                         n=out_dim,
@@ -473,6 +480,7 @@ def estimate_leaf_metrics(
                 flops_per_token += float(2 * p.shape[0] * p.shape[1])
                 gemm_shapes.append(
                     GemmSpec(
+                        name=leaf_name or p.name.split(".")[-1],
                         op="matmul",
                         m_expr="B*S",
                         k=p.shape[1],

@@ -1,5 +1,5 @@
 import React from 'react';
-import { ArrowRight, Database, Layers, Share2, X } from 'lucide-react';
+import { ArrowRight, Code2, Database, Layers, Share2, X } from 'lucide-react';
 import type { GraphEdge, GraphNode, ModelIR, WhatIfState } from '../types/ir';
 import {
   evalNodeCost,
@@ -15,7 +15,9 @@ interface InspectorDrawerProps {
   node: GraphNode | null;
   edge: GraphEdge | null;
   whatIf: WhatIfState;
+  codeOpen: boolean;
   onSelectNode: (nodeId: string) => void;
+  onOpenCodeForNode: (nodeId: string) => void;
   onClose: () => void;
 }
 
@@ -24,7 +26,9 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
   node,
   edge,
   whatIf,
+  codeOpen,
   onSelectNode,
+  onOpenCodeForNode,
   onClose,
 }) => {
   if (!node && !edge) return null;
@@ -142,14 +146,27 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
             </span>
           )}
         </div>
-        <button
-          type="button"
-          onClick={onClose}
-          className="p-1 rounded hover:bg-[var(--bg-subtle)] text-[var(--ink-muted)]"
-          aria-label="Close inspector"
-        >
-          <X className="w-3.5 h-3.5" />
-        </button>
+        <div className="flex items-center gap-1.5 shrink-0">
+          {!codeOpen && node.source_refs.length > 0 && (
+            <button
+              type="button"
+              onClick={() => onOpenCodeForNode(node.id)}
+              className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-[var(--border-hairline)] bg-[var(--bg-subtle)] hover:bg-[#e5e7eb] text-[11px] font-medium text-[var(--ink-primary)]"
+              title="Open HF source code at this node (C)"
+            >
+              <Code2 className="w-3 h-3" />
+              <span>View Code</span>
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={onClose}
+            className="p-1 rounded hover:bg-[var(--bg-subtle)] text-[var(--ink-muted)]"
+            aria-label="Close inspector"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
       </div>
 
       <div className="p-3.5 space-y-3 text-xs">
@@ -233,13 +250,20 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
             <div className="space-y-0.5 font-mono-code text-[11px] text-[var(--ink-primary)]">
               {node.metrics.gemm_shapes.map((g, idx) => (
                 <div key={idx} className="flex items-center justify-between gap-2">
-                  <span>
-                    <span className="text-[var(--ink-muted)]">{g.op}:</span>{' '}
+                  <span className="truncate">
+                    {g.name ? (
+                      <>
+                        <span className="font-semibold text-[var(--ink-primary)]">{g.name}</span>{' '}
+                        <span className="text-[var(--ink-muted)]">({g.op}):</span>{' '}
+                      </>
+                    ) : (
+                      <span className="text-[var(--ink-muted)]">{g.op}: </span>
+                    )}
                     {g.groups > 1 ? `G=${g.groups}${g.active_groups < g.groups ? ` (top-${g.active_groups})` : ''} · ` : ''}
                     M={g.m_expr} × K={g.k} × N={g.n}
                   </span>
                   {g.dtype && (
-                    <span className="text-[10px] px-1.5 rounded bg-[var(--bg-subtle)] text-[var(--ink-secondary)]">
+                    <span className="text-[10px] px-1.5 rounded bg-[var(--bg-subtle)] text-[var(--ink-secondary)] shrink-0">
                       {g.dtype}
                     </span>
                   )}

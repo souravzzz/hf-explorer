@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Loader2 } from 'lucide-react';
 import type {
   GraphEdge,
   ModelIR,
@@ -18,6 +19,7 @@ export const App: React.FC = () => {
   const [presets, setPresets] = useState<PresetSummary[]>([]);
   const [ir, setIr] = useState<ModelIR | null>(null);
   const [loading, setLoading] = useState(false);
+  const [loadingTarget, setLoadingTarget] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [pickerOpen, setPickerOpen] = useState(false);
 
@@ -29,7 +31,8 @@ export const App: React.FC = () => {
   const [rawOps, setRawOps] = useState(false);
   const [overlay, setOverlay] = useState<OverlayMode>('family');
 
-  // Code pane state
+  // Code pane state (hidden by default; opened via Code button or 'C' shortcut)
+  const [codeOpen, setCodeOpen] = useState(false);
   const [activeFile, setActiveFile] = useState<string>('');
   const [scrollToLine, setScrollToLine] = useState<number | null>(null);
   const [scrollNonce, setScrollNonce] = useState(0);
@@ -48,6 +51,7 @@ export const App: React.FC = () => {
 
   const loadModel = useCallback(async (target: string, fetchSafetensors = true) => {
     setLoading(true);
+    setLoadingTarget(target);
     setError(null);
     try {
       const res = await fetch('/api/models/trace', {
@@ -80,6 +84,7 @@ export const App: React.FC = () => {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
       setLoading(false);
+      setLoadingTarget(null);
     }
   }, []);
 
@@ -205,6 +210,36 @@ export const App: React.FC = () => {
     [ir, rawOps, selectedNodeId]
   );
 
+  const handleOpenCodeForNode = useCallback(
+    (nodeId: string) => {
+      setCodeOpen(true);
+      if (ir) {
+        const mapped = mapNodeToCode(ir, nodeId);
+        if (mapped.primaryFile) setActiveFile(mapped.primaryFile);
+        if (mapped.scrollLine != null) {
+          setScrollToLine(mapped.scrollLine);
+          setScrollNonce((n) => n + 1);
+        }
+      }
+    },
+    [ir]
+  );
+
+  const handleToggleCodeOpen = useCallback(() => {
+    setCodeOpen((prev) => {
+      const next = !prev;
+      if (next && ir && selectedNodeId) {
+        const mapped = mapNodeToCode(ir, selectedNodeId);
+        if (mapped.primaryFile) setActiveFile(mapped.primaryFile);
+        if (mapped.scrollLine != null) {
+          setScrollToLine(mapped.scrollLine);
+          setScrollNonce((n) => n + 1);
+        }
+      }
+      return next;
+    });
+  }, [ir, selectedNodeId]);
+
   const handleJumpToRef = useCallback((ref: SourceRef) => {
     setActiveFile(ref.file);
     setScrollToLine(ref.start_line);
@@ -271,6 +306,8 @@ export const App: React.FC = () => {
         onOverlayChange={setOverlay}
         rawOps={rawOps}
         onRawOpsChange={setRawOps}
+        codeOpen={codeOpen}
+        onToggleCodeOpen={handleToggleCodeOpen}
         onOpenPicker={() => setPickerOpen(true)}
       />
 
@@ -293,7 +330,7 @@ export const App: React.FC = () => {
           <>
             {/* Left Pane: Schematic SVG Canvas + Diagnostic Inspector */}
             <section
-              style={{ width: `${splitPct}%` }}
+              style={{ width: codeOpen ? `${splitPct}%` : '100%' }}
               className="h-full flex flex-col min-w-0 overflow-hidden"
             >
               <div className="flex-1 min-h-0 overflow-hidden">
@@ -306,11 +343,13 @@ export const App: React.FC = () => {
                   rawOps={rawOps}
                   overlay={overlay}
                   whatIf={whatIf}
+                  disabled={loading}
                   onSelectNode={handleSelectNodeFromDiagram}
                   onSelectEdge={handleSelectEdge}
                   onJumpToNode={handleJumpToNode}
                   onToggleExpand={handleToggleExpand}
                   onCollapseContainer={handleCollapseContainer}
+                  onToggleCodePane={handleToggleCodeOpen}
                   onExpandAll={handleExpandOneLevel}
                   onCollapseAll={handleCollapseAll}
                 />
@@ -320,7 +359,9 @@ export const App: React.FC = () => {
                 node={selectedNode}
                 edge={selectedEdge}
                 whatIf={whatIf}
+                codeOpen={codeOpen}
                 onSelectNode={handleJumpToNode}
+                onOpenCodeForNode={handleOpenCodeForNode}
                 onClose={() => {
                   setSelectedNodeId(null);
                   setSelectedEdge(null);
@@ -328,36 +369,40 @@ export const App: React.FC = () => {
               />
             </section>
 
-            {/* Draggable Splitter */}
-            <div
-              role="separator"
-              aria-orientation="vertical"
-              onMouseDown={() => {
-                draggingRef.current = true;
-                document.body.style.cursor = 'col-resize';
-              }}
-              className="w-1.5 bg-[var(--border-hairline)] hover:bg-[#2563eb]/50 cursor-col-resize transition-colors shrink-0"
-              title="Drag to resize diagram and code panes"
-            />
+            {codeOpen && (
+              <>
+                {/* Draggable Splitter */}
+                <div
+                  role="separator"
+                  aria-orientation="vertical"
+                  onMouseDown={() => {
+                    draggingRef.current = true;
+                    document.body.style.cursor = 'col-resize';
+                  }}
+                  className="w-1.5 bg-[var(--border-hairline)] hover:bg-[#2563eb]/50 cursor-col-resize transition-colors shrink-0"
+                  title="Drag to resize diagram and code panes"
+                />
 
-            {/* Right Pane: Synced HF Reference Code (CodeMirror 6) */}
-            <section
-              style={{ width: `${100 - splitPct}%` }}
-              className="h-full min-w-0 overflow-hidden"
-            >
-              <CodePane
-                ir={ir}
-                activeFile={activeFile}
-                onSelectFile={setActiveFile}
-                highlightedLines={highlightedLines}
-                callChain={codeSync.callChain}
-                scrollToLine={scrollToLine}
-                scrollNonce={scrollNonce}
-                whatIf={whatIf}
-                onClickLine={handleClickCodeLine}
-                onJumpToRef={handleJumpToRef}
-              />
-            </section>
+                {/* Right Pane: Synced HF Reference Code (CodeMirror 6) */}
+                <section
+                  style={{ width: `${100 - splitPct}%` }}
+                  className="h-full min-w-0 overflow-hidden"
+                >
+                  <CodePane
+                    ir={ir}
+                    activeFile={activeFile}
+                    onSelectFile={setActiveFile}
+                    highlightedLines={highlightedLines}
+                    callChain={codeSync.callChain}
+                    scrollToLine={scrollToLine}
+                    scrollNonce={scrollNonce}
+                    whatIf={whatIf}
+                    onClickLine={handleClickCodeLine}
+                    onJumpToRef={handleJumpToRef}
+                  />
+                </section>
+              </>
+            )}
           </>
         ) : (
           <div className="flex-1 flex flex-col items-center justify-center gap-3 text-[var(--ink-secondary)]">
@@ -376,6 +421,28 @@ export const App: React.FC = () => {
                 Open Model Picker
               </button>
             )}
+          </div>
+        )}
+
+        {/* Blocking Loading Spinner Modal (disables canvas/interactions while tracing & verifying) */}
+        {loading && (
+          <div
+            data-testid="loading-overlay"
+            role="status"
+            aria-live="polite"
+            className="fixed inset-0 z-50 bg-black/25 backdrop-blur-[2px] flex items-center justify-center p-4"
+          >
+            <div className="bg-white border border-[var(--border-strong)] rounded-xl shadow-xl px-6 py-5 max-w-sm w-full flex flex-col items-center text-center gap-3">
+              <Loader2 className="w-7 h-7 text-[#111827] animate-spin" />
+              <div>
+                <div className="font-display font-semibold text-sm text-[var(--ink-primary)]">
+                  Tracing {loadingTarget || 'model'}…
+                </div>
+                <p className="text-[11.5px] text-[var(--ink-muted)] mt-1">
+                  Resolving config, probing safetensors headers, running meta trace, and verifying IR invariants.
+                </p>
+              </div>
+            </div>
           </div>
         )}
       </main>
