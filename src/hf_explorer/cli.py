@@ -134,6 +134,8 @@ def hardware_cmd() -> None:
 @main.command("perf")
 @click.argument("model")
 @click.option("--hw", default="b200", show_default=True, help="Hardware ID (b200, mi355x) or YAML path.")
+@click.option("--engine", default="vllm", show_default=True, help="Runtime engine policy (vllm, eager, or YAML path).")
+@click.option("--compare-eager", is_flag=True, help="Show exact Eager vs Engine fusion savings delta.")
 @click.option("--mode", type=click.Choice(["prefill", "decode"]), default="decode", show_default=True)
 @click.option("-B", "--batch", default=1, show_default=True, type=int, help="Batch size.")
 @click.option("-S", "--seq", default=4096, show_default=True, type=int, help="Prompt / sequence length.")
@@ -148,6 +150,8 @@ def hardware_cmd() -> None:
 def perf_cmd(
     model: str,
     hw: str,
+    engine: str,
+    compare_eager: bool,
     mode: str,
     batch: int,
     seq: int,
@@ -185,7 +189,14 @@ def perf_cmd(
         prefix_len=prefix,
         kv_dtype=kv_dtype,
     )
-    res = evaluate_model_ir(ir, hw_spec, point, cost_model=cost_model)
+    res = evaluate_model_ir(
+        ir,
+        hw_spec,
+        point,
+        engine=engine,
+        cost_model=cost_model,
+        include_fusion_delta=compare_eager,
+    )
 
     if out_format == "json":
         click.echo(res.model_dump_json(indent=2))
@@ -227,6 +238,15 @@ def perf_cmd(
     )
     if b_parts:
         click.echo(f"Time by bound: {b_parts}")
+    if res.fusion_delta is not None:
+        fd = res.fusion_delta
+        lat_delta = f", {fd.latency_saved_ms:.2f} ms faster" if fd.latency_saved_ms is not None else ""
+        click.echo(
+            f"Fusion delta (vs eager): -{fd.hbm_bytes_saved/1e9:.2f} GB HBM (-{fd.hbm_bytes_saved_pct:.1f}%), "
+            f"-{fd.launches_saved} launches, "
+            f"act_peak {fd.eager_act_peak_bytes/(1024**3):.2f} -> {fd.fused_act_peak_bytes/(1024**3):.2f} GiB"
+            f"{lat_delta}"
+        )
 
     if breakdown in ("stages", "ops"):
         click.echo("\nStages:")

@@ -1,0 +1,157 @@
+engine: vllm
+display_name: "vLLM"
+version_note: "MVP analytical runtime profile modeled after vLLM v0.8+ (TP/EP/PP sharding + core kernel fusions)"
+
+sharding:
+  defaults:
+    embed:
+      rule: vocab_parallel
+      axis: tp_attn
+      note: "VocabParallelEmbedding splits vocabulary along TP"
+    attn_qkv:
+      rule: col_parallel
+      axis: tp_attn
+    attn_q:
+      rule: col_parallel
+      axis: tp_attn
+    attn_k:
+      rule: col_parallel
+      axis: tp_attn
+      kv_replicate_if_needed: true
+    attn_v:
+      rule: col_parallel
+      axis: tp_attn
+      kv_replicate_if_needed: true
+    attn_q_a:
+      rule: replicated
+      note: "MLA low-rank Q compression projection replicated across TP"
+    attn_q_b:
+      rule: col_parallel
+      axis: tp_attn
+    attn_kv_a:
+      rule: replicated
+      note: "MLA compressed KV latent projection replicated across TP"
+    attn_kv_b:
+      rule: col_parallel
+      axis: tp_attn
+    attn_out:
+      rule: row_parallel
+      axis: tp_attn
+      emits_comm: all_reduce
+    attn_indexer:
+      rule: replicated
+      note: "Conservative default; overridden per model family below"
+    ssm_in_proj:
+      rule: col_parallel
+      axis: tp_attn
+    ssm_out_proj:
+      rule: row_parallel
+      axis: tp_attn
+      emits_comm: all_reduce
+    ffn_gate_up:
+      rule: col_parallel
+      axis: tp_ffn
+    ffn_gate:
+      rule: col_parallel
+      axis: tp_ffn
+    ffn_up:
+      rule: col_parallel
+      axis: tp_ffn
+    ffn_down:
+      rule: row_parallel
+      axis: tp_ffn
+      emits_comm: all_reduce
+    moe_router:
+      rule: replicated
+    moe_gate_up:
+      rule: expert_col
+      ep_axis: ep
+      tp_axis: tp_moe
+    moe_gate:
+      rule: expert_col
+      ep_axis: ep
+      tp_axis: tp_moe
+    moe_up:
+      rule: expert_col
+      ep_axis: ep
+      tp_axis: tp_moe
+    moe_down:
+      rule: expert_row
+      ep_axis: ep
+      tp_axis: tp_moe
+    moe_shared_gate_up:
+      rule: col_parallel
+      axis: tp_ffn
+    moe_shared_gate:
+      rule: col_parallel
+      axis: tp_ffn
+    moe_shared_up:
+      rule: col_parallel
+      axis: tp_ffn
+    moe_shared_down:
+      rule: row_parallel
+      axis: tp_ffn
+      emits_comm: all_reduce
+    lm_head:
+      rule: col_parallel
+      axis: tp_attn
+      emits_comm: all_gather
+
+  model_overrides:
+    deepseek_v3:
+      attn_indexer:
+        rule: replicated
+        note: "vLLM replicates DeepSeek-V3/V3.2 DSA indexer across TP ranks"
+    deepseek_v32:
+      attn_indexer:
+        rule: replicated
+        note: "vLLM replicates DeepSeek-V3.2 DSA indexer across TP ranks"
+    deepseek_v4:
+      attn_indexer:
+        rule: col_parallel
+        axis: tp_attn
+        note: "DeepSeek-V4 shards indexer heads across TP ranks"
+
+fusion:
+  rules:
+    - name: allreduce_fused_rmsnorm
+      kind: sequence
+      roles: ["comm", "residual_add", "norm"]
+      note: "FlashInfer / custom AllReduce + Residual Add + RMSNorm single launch (TP > 1)"
+    - name: fused_add_rmsnorm
+      kind: sequence
+      roles: ["residual_add", "norm"]
+      note: "vLLM fused_add_rms_norm (including cross-layer residual seam)"
+    - name: flash_attention
+      kind: attn_tile
+      note: "FlashAttention / FlashMLA tiled SRAM attention eliminating O(S^2) score matrix HBM traffic"
+    - name: mla_absorbed_decode
+      kind: mla_absorb
+      phases: ["decode"]
+      note: "Absorbs kv_b_proj into Q/O projections during decode to read compressed MLA latent directly"
+    - name: qkv_parallel_linear
+      kind: horizontal_gemm
+      roles: ["attn_q", "attn_k", "attn_v"]
+      target_role: attn_qkv
+      target_label: "QKVParallelLinear"
+      note: "Merged Q/K/V GEMM reading hidden state once"
+    - name: merged_gate_up_linear
+      kind: horizontal_gemm
+      roles: ["ffn_gate", "ffn_up"]
+      target_role: ffn_gate_up
+      target_label: "MergedColumnParallelLinear (Gate+Up)"
+      note: "Merged Gate+Up GEMM reading hidden state once"
+    - name: merged_shared_gate_up_linear
+      kind: horizontal_gemm
+      roles: ["moe_shared_gate", "moe_shared_up"]
+      target_role: moe_shared_gate_up
+      target_label: "SharedExperts Gate+Up"
+      note: "Merged shared-expert Gate+Up GEMM"
+    - name: silu_and_mul
+      kind: sequence
+      roles: ["ffn_act", "ffn_gate_mul"]
+      note: "Fused silu_and_mul / gelu_and_mul eliminating intermediate HBM pass"
+    - name: fused_moe_act
+      kind: sequence
+      roles: ["moe_gate_up", "moe_act"]
+      note: "Fused MoE gate_up GEMM + epilogue activation"

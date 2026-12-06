@@ -49,11 +49,32 @@ def _stage_activation_peak_b1(stage: StageBlock, point: WorkloadPoint) -> float:
         live = 0.0
         for td in op.inputs:
             b = td.eval_bytes(b1_point, batch_scale_den=1)
+            if (
+                b1_point.phase == "prefill"
+                and op.sampled_last_token_in_prefill
+                and b1_point.effective_query_tokens_per_seq > 1
+            ):
+                b /= float(b1_point.effective_query_tokens_per_seq)
             live += b
             if op.role == "residual_add" and b > residual_bytes:
                 residual_bytes = b
         for td in op.outputs:
-            live += td.eval_bytes(b1_point, batch_scale_den=1)
+            b = td.eval_bytes(b1_point, batch_scale_den=1)
+            if (
+                b1_point.phase == "prefill"
+                and op.sampled_last_token_in_prefill
+                and b1_point.effective_query_tokens_per_seq > 1
+            ):
+                b /= float(b1_point.effective_query_tokens_per_seq)
+            live += b
+        if op.kind == "attention" and op.cache is not None and op.cache.eager_materializes_scores:
+            c = op.cache
+            h_local = float(max(1, c.mla_num_heads)) / float(max(1, c.compute_shard_divisor))
+            s_q = float(b1_point.effective_query_tokens_per_seq)
+            eff_kv = float(b1_point.effective_kv_len)
+            if c.kv_window_size:
+                eff_kv = min(eff_kv, float(c.kv_window_size))
+            live += h_local * s_q * eff_kv * dtype_bytes(op.compute_dtype)
         peak = max(peak, live + residual_bytes)
     return peak
 

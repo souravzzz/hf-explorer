@@ -17,7 +17,21 @@ from .cost_model import (
     StepSummary,
     resolve_cost_model,
 )
-from .evaluator import EvalResult, evaluate_model_ir, evaluate_program
+from .engine_policy import (
+    EnginePolicy,
+    FusionRuleSpec,
+    ShardingRuleSpec,
+    list_engines,
+    load_engine_policy,
+)
+from .evaluator import (
+    EvalResult,
+    FusionDelta,
+    compute_fusion_delta,
+    evaluate_model_ir,
+    evaluate_program,
+)
+from .fusion import apply_fusion
 from .hardware import HardwareSpec, list_hardware, load_hardware
 from .ir import (
     AxisTerm,
@@ -42,10 +56,13 @@ __all__ = [
     "CacheContract",
     "CommPricer",
     "CommSpec",
+    "EnginePolicy",
     "EvalResult",
     "ExecOp",
     "ExecutionProgram",
+    "FusionDelta",
     "FusionRecord",
+    "FusionRuleSpec",
     "HardwareSpec",
     "MemoryBreakdown",
     "OpCost",
@@ -53,6 +70,7 @@ __all__ = [
     "Refusal",
     "SerialStepScheduler",
     "ShardAssignment",
+    "ShardingRuleSpec",
     "SimpleSolRoofline",
     "StageBlock",
     "StageCost",
@@ -61,12 +79,16 @@ __all__ = [
     "TensorDesc",
     "WeightRef",
     "WorkloadPoint",
+    "apply_fusion",
+    "compute_fusion_delta",
     "dtype_bytes",
     "evaluate_capacity",
     "evaluate_model_ir",
     "evaluate_program",
     "lift_model_ir",
+    "list_engines",
     "list_hardware",
+    "load_engine_policy",
     "load_hardware",
     "peak_dtype_key",
     "resolve_cost_model",

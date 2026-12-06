@@ -319,6 +319,18 @@ class SimpleSolRoofline:
             act_io_bytes += td.eval_bytes(point, batch_scale_den=op.batch_scale_den)
         if point.phase == "prefill" and op.sampled_last_token_in_prefill and point.effective_query_tokens_per_seq > 1:
             act_io_bytes /= float(point.effective_query_tokens_per_seq)
+        # Unfused eager attention materializes [B_local, H_local, S_q, S_kv] score + prob matrices in HBM
+        # (2 writes + 2 reads = 4 passes over score matrix; eliminated by flash_attention fusion).
+        if op.kind == "attention" and op.cache is not None and op.cache.eager_materializes_scores:
+            c = op.cache
+            h_local = float(max(1, c.mla_num_heads)) / float(max(1, c.compute_shard_divisor))
+            eff_kv = float(point.effective_kv_len)
+            if c.kv_window_size:
+                eff_kv = min(eff_kv, float(c.kv_window_size))
+            if c.sparse_topk_keys:
+                eff_kv = min(eff_kv, float(c.sparse_topk_keys))
+            score_elems = b_local * h_local * s_q * eff_kv
+            act_io_bytes += 4.0 * score_elems * dtype_bytes(op.compute_dtype)
         act_io_bytes *= op.copy_count
 
         hbm_bytes = weight_bytes + kv_bytes + state_bytes + act_io_bytes

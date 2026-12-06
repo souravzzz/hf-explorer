@@ -304,6 +304,11 @@ class CacheContract(BaseModel):
     mla_qk_nope_head_dim: int = 0
     mla_v_head_dim: int = 0
     mla_num_heads: int = 0
+    # True in unfused eager attention (materializes [B, H, S_q, S_kv] score matrix in HBM);
+    # cleared to False by flash_attention fusion pass.
+    eager_materializes_scores: bool = True
+    # True once MLA decode absorption has folded kv_b_proj into Q/O projections.
+    mla_absorbed: bool = False
 
 
 class CommSpec(BaseModel):
