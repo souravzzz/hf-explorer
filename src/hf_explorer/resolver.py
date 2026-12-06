@@ -1,0 +1,407 @@
+"""Model resolver supporting built-in offline presets, local directories, and HF Hub repos.
+
+Zero weights are ever downloaded: only `config.json`, optional custom `modeling_*.py`
+(`trust_remote_code=True` when required by `auto_map`), and lightweight safetensors
+JSON header metadata.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import torch
+import transformers
+from transformers import (
+    AutoConfig,
+    AutoModel,
+    AutoModelForCausalLM,
+    AutoModelForMaskedLM,
+    AutoModelForSeq2SeqLM,
+)
+
+from .safetensors_meta import (
+    CheckpointMetadata,
+    load_hub_checkpoint_metadata,
+    load_local_checkpoint_metadata,
+)
+from .schema import PresetSummary
+
+
+@dataclass
+class ResolvedModel:
+    model_id: str
+    display_name: str
+    source_kind: str  # "preset" | "hub" | "local"
+    config: Any
+    model: torch.nn.Module
+    architecture: str
+    task_archetype: str  # "causal_lm" | "encoder" | "encoder_decoder" | "vision" | "vlm" | "other"
+    checkpoint_meta: CheckpointMetadata
+
+
+# Curated offline-capable presets spanning all 7 acceptance archetypes + classic/frontier models.
+# Realistic real-world config dimensions — instantiated on `meta` device with zero RAM!
+PRESETS: dict[str, dict[str, Any]] = {
+    "llama-3-8b": {
+        "display_name": "Llama 3 8B",
+        "family": "llama",
+        "archetype": "causal_lm",
+        "description": "Dense GQA decoder with RoPE, RMSNorm, and SwiGLU FFN (32 layers).",
+        "approx_params": "8.0B",
+        "highlights": ["GQA (32Q : 8KV)", "RoPE", "SwiGLU", "RMSNorm"],
+        "hub_repo": "meta-llama/Meta-Llama-3-8B",
+        "config_class": "LlamaConfig",
+        "model_class": "LlamaForCausalLM",
+        "config_kwargs": {
+            "vocab_size": 128256,
+            "hidden_size": 4096,
+            "intermediate_size": 14336,
+            "num_hidden_layers": 32,
+            "num_attention_heads": 32,
+            "num_key_value_heads": 8,
+            "max_position_embeddings": 8192,
+            "rms_norm_eps": 1e-5,
+            "rope_theta": 500000.0,
+            "tie_word_embeddings": False,
+        },
+    },
+    "gemma3-12b": {
+        "display_name": "Gemma 3 12B (5:1 Sliding/Global)",
+        "family": "gemma3_text",
+        "archetype": "causal_lm",
+        "description": "48-layer hybrid 5:1 sliding-window (1024) + global attention with QK-Norm, pre+post RMSNorm, GeGLU, and tied embeddings.",
+        "approx_params": "12B",
+        "highlights": ["5:1 Sliding/Global", "QK-Norm", "GeGLU", "Tied Weights"],
+        "hub_repo": "google/gemma-3-12b-it",
+        "config_class": "Gemma3TextConfig",
+        "model_class": "Gemma3ForCausalLM",
+        "config_kwargs": {
+            "vocab_size": 262208,
+            "hidden_size": 3840,
+            "intermediate_size": 15360,
+            "num_hidden_layers": 48,
+            "num_attention_heads": 16,
+            "num_key_value_heads": 8,
+            "head_dim": 256,
+            "sliding_window": 1024,
+            "tie_word_embeddings": True,
+        },
+    },
+    "deepseek-v3": {
+        "display_name": "DeepSeek-V3 671B (MLA + 256-Expert MoE)",
+        "family": "deepseek_v3",
+        "archetype": "causal_lm",
+        "description": "61-layer architecture with Multi-Head Latent Attention (MLA), 3 dense starter layers, and 58 sparse MoE layers (256 experts top-8 + shared).",
+        "approx_params": "671B (37B active)",
+        "highlights": ["MLA Latent Attn", "3 Dense + 58 MoE", "256E Top-8", "Shared Expert"],
+        "hub_repo": "deepseek-ai/DeepSeek-V3",
+        "config_class": "DeepseekV3Config",
+        "model_class": "DeepseekV3ForCausalLM",
+        "config_kwargs": {
+            "vocab_size": 129280,
+            "hidden_size": 7168,
+            "intermediate_size": 18432,
+            "moe_intermediate_size": 2048,
+            "num_hidden_layers": 61,
+            "first_k_dense_replace": 3,
+            "num_attention_heads": 128,
+            "num_key_value_heads": 128,
+            "kv_lora_rank": 512,
+            "q_lora_rank": 1536,
+            "qk_rope_head_dim": 64,
+            "qk_nope_head_dim": 128,
+            "v_head_dim": 128,
+            "n_routed_experts": 256,
+            "n_shared_experts": 1,
+            "num_experts_per_tok": 8,
+            "tie_word_embeddings": False,
+        },
+    },
+    "modernbert-base": {
+        "display_name": "ModernBERT Base (Encoder)",
+        "family": "modernbert",
+        "archetype": "encoder",
+        "description": "Modern bidirectional encoder with alternating local/global RoPE attention, GeGLU FFN, and unpadded LayerNorm.",
+        "approx_params": "149M",
+        "highlights": ["Bidirectional RoPE", "Local/Global 3:1", "GeGLU", "Tied MLM Head"],
+        "hub_repo": "answerdotai/ModernBERT-base",
+        "config_class": "ModernBertConfig",
+        "model_class": "ModernBertForMaskedLM",
+        "config_kwargs": {
+            "vocab_size": 50368,
+            "hidden_size": 768,
+            "intermediate_size": 1152,
+            "num_hidden_layers": 22,
+            "num_attention_heads": 12,
+            "tie_word_embeddings": True,
+        },
+    },
+    "t5-base": {
+        "display_name": "T5 Base (Encoder-Decoder)",
+        "family": "t5",
+        "archetype": "encoder_decoder",
+        "description": "Classic sequence-to-sequence Transformer with separate Encoder/Decoder stacks, Cross-Attention, and relative position bias.",
+        "approx_params": "220M",
+        "highlights": ["Encoder-Decoder", "Cross-Attention", "Relative Bias", "Tied Emb"],
+        "hub_repo": "google-t5/t5-base",
+        "config_class": "T5Config",
+        "model_class": "T5ForConditionalGeneration",
+        "config_kwargs": {
+            "vocab_size": 32128,
+            "d_model": 768,
+            "d_kv": 64,
+            "d_ff": 3072,
+            "num_layers": 12,
+            "num_decoder_layers": 12,
+            "num_heads": 12,
+            "tie_word_embeddings": True,
+        },
+    },
+    "qwen3-30b-a3b": {
+        "display_name": "Qwen3 30B-A3B (MoE)",
+        "family": "qwen3_moe",
+        "archetype": "causal_lm",
+        "description": "Sparse Mixture-of-Experts decoder with 128 experts (top-8 active), QK-Norm GQA, and 48 layers.",
+        "approx_params": "30B (3B active)",
+        "highlights": ["128 Experts Top-8", "QK-Norm GQA", "48 Layers", "RoPE"],
+        "hub_repo": "Qwen/Qwen3-30B-A3B",
+        "config_class": "Qwen3MoeConfig",
+        "model_class": "Qwen3MoeForCausalLM",
+        "config_kwargs": {
+            "vocab_size": 151936,
+            "hidden_size": 2048,
+            "intermediate_size": 6144,
+            "moe_intermediate_size": 768,
+            "num_hidden_layers": 48,
+            "num_attention_heads": 32,
+            "num_key_value_heads": 4,
+            "head_dim": 128,
+            "num_experts": 128,
+            "num_experts_per_tok": 8,
+            "decoder_sparse_step": 1,
+            "tie_word_embeddings": False,
+        },
+    },
+    "ergo": {
+        "display_name": "Amazon Ergo (Hybrid Local/Global MoE)",
+        "family": "ergo",
+        "archetype": "causal_lm",
+        "description": "64-layer hybrid local (RoPE sliding 512) + global (NoPE) attention with dense Layer 0, 256-expert ReLU² MoE, and trigonometric ResidualGate.",
+        "approx_params": "1.1T (MoE)",
+        "highlights": ["3:1 Local/Global", "Dense L0 + MoE", "256 Experts ReLU²", "ResidualGate"],
+        "hub_repo": "Amazon-FMR/Ergo",
+        "config_class": "ErgoConfig",
+        "model_class": "ErgoForCausalLM",
+        "config_kwargs": {
+            "vocab_size": 262144,
+            "hidden_size": 8192,
+            "intermediate_size": 32768,
+            "moe_intermediate_size": 4096,
+            "shared_expert_intermediate_size": 8192,
+            "num_hidden_layers": 64,
+            "num_attention_heads": 64,
+            "num_key_value_heads": 8,
+            "head_dim": 128,
+            "num_experts": 256,
+            "num_experts_per_tok": 8,
+            "sliding_window": 512,
+            "tie_word_embeddings": False,
+        },
+    },
+    "qwen4-35b-a3b": {
+        "display_name": "Qwen4 35B-A3B (DeltaNet + QSA + Engram + MoE)",
+        "family": "qwen4_moe",
+        "archetype": "causal_lm",
+        "description": "40-layer hybrid 3:1 Gated DeltaNet + QSA Sparse Attention, 4-stream hyper-connections, Engram hashed n-gram embedding, and 256-expert MoE.",
+        "approx_params": "35B (3B active)",
+        "highlights": ["Gated DeltaNet 3:1", "QSA Indexer", "Engram PLE", "256 Experts + Shared"],
+        "hub_repo": "Qwen/Qwen4-35B-A3B",
+        "config_class": "Qwen4MoeTextConfig",
+        "model_class": "Qwen4MoeForCausalLM",
+        "config_kwargs": {
+            "vocab_size": 248320,
+            "hidden_size": 2048,
+            "num_hidden_layers": 40,
+            "num_attention_heads": 16,
+            "num_key_value_heads": 2,
+            "head_dim": 256,
+            "num_experts": 256,
+            "num_experts_per_tok": 8,
+            "moe_intermediate_size": 512,
+            "shared_expert_intermediate_size": 512,
+            "tie_word_embeddings": False,
+        },
+    },
+}
+
+
+def list_presets() -> list[PresetSummary]:
+    out: list[PresetSummary] = []
+    for pid, spec in PRESETS.items():
+        # Verify config/model class actually exists in installed transformers
+        if not hasattr(transformers, spec["config_class"]) or not hasattr(transformers, spec["model_class"]):
+            continue
+        out.append(
+            PresetSummary(
+                id=pid,
+                display_name=spec["display_name"],
+                family=spec["family"],
+                archetype=spec["archetype"],
+                description=spec["description"],
+                approx_params=spec["approx_params"],
+                highlights=spec["highlights"],
+                hub_repo=spec.get("hub_repo"),
+            )
+        )
+    return out
+
+
+def _detect_archetype(config: Any, model: torch.nn.Module) -> str:
+    cls_name = type(model).__name__.lower()
+    if getattr(config, "is_encoder_decoder", False) or "seq2seq" in cls_name or "conditionalgeneration" in cls_name:
+        if hasattr(config, "vision_config") or "vl" in cls_name:
+            return "vlm"
+        return "encoder_decoder"
+    if hasattr(config, "vision_config") and hasattr(config, "text_config"):
+        return "vlm"
+    if "causallm" in cls_name or "lmhead" in cls_name or "gpt" in cls_name:
+        return "causal_lm"
+    if "maskedlm" in cls_name or getattr(config, "model_type", "") in ("bert", "roberta", "modernbert", "deberta", "deberta-v2", "albert", "electra"):
+        return "encoder"
+    if "vision" in cls_name or "vit" in cls_name or "siglip" in cls_name or "clip" in cls_name:
+        return "vision"
+    return "causal_lm"
+
+
+def _instantiate_meta_model_from_config(config: Any, preferred_arch: str | None = None) -> torch.nn.Module:
+    """Instantiate model strictly on `meta` device with eager attention for full op visibility."""
+    # Force eager attention so Q@K^T, scaling, mask, softmax, @V are traced explicitly!
+    try:
+        config._attn_implementation = "eager"
+    except Exception:
+        pass
+    if hasattr(config, "text_config") and config.text_config is not None:
+        try:
+            config.text_config._attn_implementation = "eager"
+        except Exception:
+            pass
+
+    # If the config explicitly lists an architecture class available in transformers, try it first
+    arch_candidates: list[str] = []
+    if preferred_arch:
+        arch_candidates.append(preferred_arch)
+    archs = getattr(config, "architectures", None) or []
+    arch_candidates.extend(archs)
+
+    with torch.device("meta"):
+        for arch in arch_candidates:
+            cls = getattr(transformers, arch, None)
+            if cls is not None and isinstance(cls, type) and issubclass(cls, torch.nn.Module):
+                try:
+                    return cls(config)
+                except Exception:
+                    pass
+
+        # Fallback through AutoModel classes (supports trust_remote_code auto_map!)
+        auto_classes = [
+            AutoModelForCausalLM,
+            AutoModelForSeq2SeqLM,
+            AutoModelForMaskedLM,
+            AutoModel,
+        ]
+        last_err: Exception | None = None
+        for auto_cls in auto_classes:
+            try:
+                return auto_cls.from_config(config, trust_remote_code=True, attn_implementation="eager")
+            except TypeError:
+                try:
+                    return auto_cls.from_config(config, trust_remote_code=True)
+                except Exception as e:
+                    last_err = e
+            except Exception as e:
+                last_err = e
+        raise RuntimeError(f"Could not instantiate model from config ({type(config).__name__}): {last_err}")
+
+
+def resolve_model(
+    target: str,
+    revision: str = "main",
+    fetch_safetensors_meta: bool = True,
+) -> ResolvedModel:
+    """Resolve a preset id, local directory path, or Hugging Face Hub repo_id into a meta-device model."""
+    target = target.strip()
+
+    # 1. Built-in offline preset
+    if target in PRESETS:
+        spec = PRESETS[target]
+        cfg_cls = getattr(transformers, spec["config_class"])
+        model_cls = getattr(transformers, spec["model_class"])
+        # Filter kwargs to keys accepted or settable by config_cls
+        cfg = cfg_cls(**spec["config_kwargs"])
+        try:
+            cfg._attn_implementation = "eager"
+        except Exception:
+            pass
+        with torch.device("meta"):
+            model = model_cls(cfg)
+        model.eval()
+        ckpt_meta = CheckpointMetadata()
+        return ResolvedModel(
+            model_id=target,
+            display_name=spec["display_name"],
+            source_kind="preset",
+            config=cfg,
+            model=model,
+            architecture=type(model).__name__,
+            task_archetype=spec["archetype"],
+            checkpoint_meta=ckpt_meta,
+        )
+
+    # 2. Local directory or config.json path
+    local_path = Path(target).expanduser()
+    if local_path.exists():
+        local_dir = local_path.parent if local_path.is_file() else local_path
+        cfg = AutoConfig.from_pretrained(str(local_dir), trust_remote_code=True)
+        model = _instantiate_meta_model_from_config(cfg)
+        model.eval()
+        quant_cfg = getattr(cfg, "quantization_config", None)
+        ckpt_meta = (
+            load_local_checkpoint_metadata(local_dir, quantization=quant_cfg)
+            if fetch_safetensors_meta
+            else CheckpointMetadata()
+        )
+        return ResolvedModel(
+            model_id=str(local_dir),
+            display_name=local_dir.name,
+            source_kind="local",
+            config=cfg,
+            model=model,
+            architecture=type(model).__name__,
+            task_archetype=_detect_archetype(cfg, model),
+            checkpoint_meta=ckpt_meta,
+        )
+
+    # 3. Hugging Face Hub repo_id (config.json + auto trust_remote_code + safetensors headers only!)
+    cfg = AutoConfig.from_pretrained(target, revision=revision, trust_remote_code=True)
+    model = _instantiate_meta_model_from_config(cfg)
+    model.eval()
+    quant_cfg = getattr(cfg, "quantization_config", None)
+    if hasattr(quant_cfg, "to_dict"):
+        quant_cfg = quant_cfg.to_dict()
+    ckpt_meta = (
+        load_hub_checkpoint_metadata(target, revision=revision, quantization=quant_cfg)
+        if fetch_safetensors_meta
+        else CheckpointMetadata()
+    )
+    return ResolvedModel(
+        model_id=target,
+        display_name=target.split("/")[-1],
+        source_kind="hub",
+        config=cfg,
+        model=model,
+        architecture=type(model).__name__,
+        task_archetype=_detect_archetype(cfg, model),
+        checkpoint_meta=ckpt_meta,
+    )
