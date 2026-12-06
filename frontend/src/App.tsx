@@ -206,7 +206,7 @@ function readInitialUrlParams(): {
   const defaultTpMoe = ep > 1 ? 1 : tp;
   const tpMoe = parseClamped('tp_moe', defaultTpMoe, 1, 64);
   const spFlag = sp.get('sp') === '1' || sp.get('sp') === 'true';
-  const prefixLen = parseClamped('prefix', 0, 0, 131071);
+  const prefixLen = parseClamped('prefix', 0, 0, 1048575);
   const kvDtypeRaw = sp.get('kvdtype')?.trim() || '';
   const kvDtype = kvDtypeRaw && kvDtypeRaw !== 'auto' ? kvDtypeRaw : null;
 
@@ -236,8 +236,8 @@ function readInitialUrlParams(): {
     whatIf: {
       execMode,
       batchSize: parseClamped('b', defaults.batchSize, 1, 1024),
-      seqLen: parseClamped('s', defaults.seqLen, 1, 131072),
-      kvLen: parseClamped('kv', defaults.kvLen, 1, 131072),
+      seqLen: parseClamped('s', defaults.seqLen, 1, 1048576),
+      kvLen: parseClamped('kv', defaults.kvLen, 1, 1048576),
     },
   };
 }
@@ -1102,7 +1102,6 @@ export const App: React.FC = () => {
   const handleInspectExecOpInProfiler = useCallback(
     (op: OpCost) => {
       setSelectedExecOpId(op.exec_op_id);
-      setPerfInspectorOpen(true);
       setInspectorTab('details');
       setWorkspaceTab('perf');
     },
@@ -1299,10 +1298,24 @@ export const App: React.FC = () => {
               <ParetoSweepView
                 isActive={workspaceTab === 'sweep'}
                 modelId={ir.model.id}
+                displayName={ir.model.display_name}
                 revision={activeRevision}
                 fetchSafetensors={activeFetchSafetensors}
                 isMoE={isCurrentModelMoE}
                 taskArchetype={ir.model.task_archetype}
+                declaredMaxContext={
+                  (() => {
+                    const cfg = ir.model.config || {};
+                    const tc = (cfg.text_config as Record<string, unknown> | undefined) || {};
+                    const raw =
+                      tc.max_position_embeddings ??
+                      cfg.max_position_embeddings ??
+                      tc.max_seq_len ??
+                      cfg.max_seq_len ??
+                      null;
+                    return typeof raw === 'number' && raw > 0 ? raw : null;
+                  })()
+                }
                 whatIf={whatIf}
                 onWhatIfChange={setWhatIf}
                 engine={perfDeployment.engine}

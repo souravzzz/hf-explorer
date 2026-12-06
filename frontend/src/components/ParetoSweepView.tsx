@@ -9,16 +9,19 @@ import {
   Crosshair,
   Download,
   Hand,
+  ImageDown,
   Info,
   Loader2,
   Maximize2,
   Minus,
+  MoveUpRight,
   Pin,
   Plus,
   RefreshCw,
   RotateCcw,
   ScatterChart,
   Table2,
+  Trash2,
   X,
 } from 'lucide-react';
 import type { ModelMeta, WhatIfState } from '../types/ir';
@@ -42,14 +45,17 @@ import {
   type LogDomain,
 } from '../lib/useLogPlotViewport';
 import { BufferedNumberControl, SEQ_PRESETS } from './BufferedNumberControl';
+import { copyToClipboard } from '../lib/clipboard';
 
 interface ParetoSweepViewProps {
   isActive: boolean;
   modelId: string;
+  displayName?: string;
   revision: string;
   fetchSafetensors: boolean;
   isMoE: boolean;
   taskArchetype: ModelMeta['task_archetype'];
+  declaredMaxContext?: number | null;
   whatIf: WhatIfState;
   onWhatIfChange: (next: WhatIfState) => void;
   engine: 'vllm' | 'eager';
@@ -62,13 +68,42 @@ interface ParetoSweepViewProps {
   onInspectPoint: (point: SweepPoint, targetTab: 'perf' | 'xray') => void;
 }
 
+interface SpeedupArrow {
+  id: string;
+  fromId: string;
+  toId: string;
+  fromPt: SweepPoint;
+  toPt: SweepPoint;
+}
+
 const GPU_OPTIONS = [1, 2, 4, 8, 16, 32];
 const CONTEXT_QUICK = [
   { label: '1K', value: 1024 },
   { label: '4K', value: 4096 },
-  { label: '16K', value: 16384 },
   { label: '32K', value: 32768 },
+  { label: '128K', value: 131072 },
+  { label: '1M', value: 1048576 },
 ];
+
+function formatCompactCtx(n: number): string {
+  if (n >= 1048576 && n % 1048576 === 0) return `${n / 1048576}M`;
+  if (n >= 1024 && n % 1024 === 0) return `${n / 1024}K`;
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
+  if (n >= 10_000) return `${(n / 1000).toFixed(0)}K`;
+  return String(n);
+}
+
+function formatArrowSpeedup(fromPt: SweepPoint, toPt: SweepPoint): {
+  label: string;
+  isGain: boolean;
+} {
+  const gpuRatio = toPt.tok_s_per_gpu / Math.max(1e-9, fromPt.tok_s_per_gpu);
+  const formatted =
+    gpuRatio >= 10
+      ? gpuRatio.toFixed(1)
+      : gpuRatio.toFixed(2).replace(/0$/, '');
+  return { label: `${formatted}×`, isGain: gpuRatio >= 1 };
+}
 
 const HW_COLORS: Record<string, string> = {
   b200: '#0f766e',
@@ -93,10 +128,12 @@ const PLOT_LAYOUT = {
 export const ParetoSweepView: React.FC<ParetoSweepViewProps> = ({
   isActive,
   modelId,
+  displayName,
   revision,
   fetchSafetensors,
   isMoE,
   taskArchetype,
+  declaredMaxContext = null,
   whatIf,
   onWhatIfChange,
   engine,
@@ -131,6 +168,19 @@ export const ParetoSweepView: React.FC<ParetoSweepViewProps> = ({
   const [copiedYaml, setCopiedYaml] = useState<boolean>(false);
   const [reevalNonce, setReevalNonce] = useState<number>(0);
 
+  // Speedup arrow annotations (executive comparison mode — snaps strictly to hovered points!)
+  const [arrowMode, setArrowMode] = useState<boolean>(false);
+  const [speedupArrows, setSpeedupArrows] = useState<SpeedupArrow[]>([]);
+  const [draftArrow, setDraftArrow] = useState<{
+    fromPt: SweepPoint;
+    toPt: SweepPoint | null;
+    cursorX: number;
+    cursorY: number;
+  } | null>(null);
+  const draftArrowRef = useRef(draftArrow);
+  draftArrowRef.current = draftArrow;
+  const [exportingPng, setExportingPng] = useState<boolean>(false);
+
   const lastFetchedKeyRef = useRef<string | null>(null);
   const bypassNextRef = useRef<boolean>(false);
 
@@ -139,10 +189,18 @@ export const ParetoSweepView: React.FC<ParetoSweepViewProps> = ({
     setSelectedStrategies(isMoE ? ['tp', 'dp_ep', 'tp_ep'] : ['tp', 'pp']);
     setFocusedPt(null);
     setHoveredPt(null);
+    setSpeedupArrows([]);
+    setDraftArrow(null);
     setResult(null);
     setError(null);
     lastFetchedKeyRef.current = null;
   }, [modelId, isMoE]);
+
+  // Clear arrows if phase/context changes so annotations never reference stale coordinates
+  useEffect(() => {
+    setSpeedupArrows([]);
+    setDraftArrow(null);
+  }, [phase, contextLen]);
 
   const setContextLen = useCallback(
     (nextVal: number) => {
@@ -249,10 +307,12 @@ export const ParetoSweepView: React.FC<ParetoSweepViewProps> = ({
     }
   };
 
-  const handleCopyYaml = () => {
-    navigator.clipboard?.writeText(buildSweepYaml(modelId, sweepSpec));
-    setCopiedYaml(true);
-    window.setTimeout(() => setCopiedYaml(false), 1800);
+  const handleCopyYaml = async () => {
+    const ok = await copyToClipboard(buildSweepYaml(modelId, sweepSpec));
+    if (ok) {
+      setCopiedYaml(true);
+      window.setTimeout(() => setCopiedYaml(false), 1800);
+    }
   };
 
   const handleDownloadCsv = () => {
@@ -275,17 +335,20 @@ export const ParetoSweepView: React.FC<ParetoSweepViewProps> = ({
     return showDominated ? result.points : result.points.filter((p) => p.is_pareto);
   }, [result, showDominated]);
 
+  // Open fitted directly to the Pareto frontier curves (falling back to all feasible points if 0 Pareto)
   const defaultDomain: LogDomain = useMemo(() => {
-    const pts = result?.points ?? [];
-    if (!pts.length) return { xMin: 0, xMax: 3, yMin: 0, yMax: 4 };
+    const allPts = result?.points ?? [];
+    if (!allPts.length) return { xMin: 0, xMax: 3, yMin: 0, yMax: 4 };
+    const frontPts = allPts.filter((p) => p.is_pareto);
+    const pts = frontPts.length >= 2 ? frontPts : allPts;
     const xs = pts.map((p) => Math.max(0.05, p.tok_s_per_user));
     const ys = pts.map((p) => Math.max(0.05, p.tok_s_per_gpu));
     const minLx = Math.log10(Math.min(...xs));
     const maxLx = Math.log10(Math.max(...xs));
     const minLy = Math.log10(Math.min(...ys));
     const maxLy = Math.log10(Math.max(...ys));
-    const padX = Math.max(0.15, (maxLx - minLx) * 0.12);
-    const padY = Math.max(0.15, (maxLy - minLy) * 0.14);
+    const padX = Math.max(0.12, (maxLx - minLx) * 0.14);
+    const padY = Math.max(0.12, (maxLy - minLy) * 0.18);
     return {
       xMin: minLx - padX,
       xMax: maxLx + padX,
@@ -299,6 +362,50 @@ export const ParetoSweepView: React.FC<ParetoSweepViewProps> = ({
     defaultDomain,
     resetKey: `${modelId}:${phase}:${contextLen}`,
   });
+
+  const pointsById = useMemo(() => {
+    const m = new Map<string, SweepPoint>();
+    for (const p of result?.points ?? []) m.set(p.point_id, p);
+    return m;
+  }, [result?.points]);
+
+  // Track pointer movement & release while dragging a speedup arrow (no SVG pointer capture so
+  // child point hover events fire directly and accurately!)
+  const isDrawingArrow = draftArrow !== null;
+  useEffect(() => {
+    if (!isDrawingArrow) return;
+    const onMove = (e: PointerEvent) => {
+      const pt = viewport.clientToSvg(e.clientX, e.clientY);
+      if (!pt) return;
+      setDraftArrow((prev) => (prev ? { ...prev, cursorX: pt.x, cursorY: pt.y } : null));
+    };
+    const onUp = () => {
+      const cur = draftArrowRef.current;
+      if (cur?.toPt && cur.toPt.point_id !== cur.fromPt.point_id) {
+        const fromPt = cur.fromPt;
+        const toPt = cur.toPt;
+        setSpeedupArrows((prev) => [
+          ...prev,
+          {
+            id: `${fromPt.point_id}->${toPt.point_id}:${Date.now()}`,
+            fromId: fromPt.point_id,
+            toId: toPt.point_id,
+            fromPt,
+            toPt,
+          },
+        ]);
+      }
+      setDraftArrow(null);
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
+    return () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
+    };
+  }, [isDrawingArrow, viewport.clientToSvg]);
 
   const paretoCurves = useMemo(() => {
     if (!result) return [];
@@ -315,6 +422,106 @@ export const ParetoSweepView: React.FC<ParetoSweepViewProps> = ({
       pts: [...pts].sort((a, b) => a.tok_s_per_user - b.tok_s_per_user),
     }));
   }, [result]);
+
+  // Export executive-ready 2× HiDPI PNG (clean light canvas + title + HW legend + drawn speedup arrows)
+  const handleDownloadChartPng = useCallback(() => {
+    const svgEl = viewport.svgRef.current;
+    if (!svgEl || !result) return;
+    setExportingPng(true);
+    try {
+      const rootStyle = getComputedStyle(document.documentElement);
+      const resolveVars = (raw: string) =>
+        raw.replace(/var\((--[^)]+)\)/g, (_m, varName: string) => {
+          const v = rootStyle.getPropertyValue(varName).trim();
+          return v || '#334155';
+        });
+
+      const clone = svgEl.cloneNode(true) as SVGSVGElement;
+      const headerH = 54;
+      const exportW = PLOT_LAYOUT.width;
+      const exportH = PLOT_LAYOUT.height + headerH;
+
+      // Serialize inner SVG content with CSS variables resolved
+      const innerMarkup = resolveVars(clone.innerHTML);
+      const titleText = `${displayName || modelId} — 2D Pareto Frontier (${phase === 'decode' ? 'Decode' : 'Prefill'})`;
+      const subtitleText = `${phase === 'decode' ? `KV=${formatCompactCtx(contextLen)}` : `S=${formatCompactCtx(contextLen)}`} · ${engine.toUpperCase()}${kvDtype ? ` · KV:${kvDtype}` : ''} · GPUs: [${selectedGpus.join(', ')}]`;
+      const esc = (s: string) =>
+        s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+
+      const legendItems = paretoCurves
+        .map((c, idx) => {
+          const lx = exportW - 24 - (paretoCurves.length - 1 - idx) * 86;
+          return `<g transform="translate(${lx}, 26)">
+            <line x1="-22" y1="0" x2="-6" y2="0" stroke="${c.color}" stroke-width="2.5" />
+            <circle cx="-14" cy="0" r="3" fill="${c.color}" />
+            <text x="0" y="3.5" font-family="ui-monospace, Menlo, monospace" font-size="11" font-weight="700" fill="${c.color}">${esc(c.hwId.toUpperCase())}</text>
+          </g>`;
+        })
+        .join('');
+
+      const fullSvg = `<svg xmlns="http://www.w3.org/2000/svg" width="${exportW}" height="${exportH}" viewBox="0 0 ${exportW} ${exportH}">
+        <style>
+          text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+          .font-mono-code { font-family: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace; }
+        </style>
+        <rect x="0" y="0" width="${exportW}" height="${exportH}" fill="#ffffff" />
+        <text x="20" y="23" font-size="14" font-weight="700" fill="#111827">${esc(titleText)}</text>
+        <text x="20" y="40" font-size="10.5" fill="#64748b" class="font-mono-code">${esc(subtitleText)}</text>
+        ${legendItems}
+        <line x1="20" y1="${headerH - 4}" x2="${exportW - 20}" y2="${headerH - 4}" stroke="#e2e6ec" stroke-width="1" />
+        <g transform="translate(0, ${headerH})">${innerMarkup}</g>
+      </svg>`;
+
+      const blob = new Blob([fullSvg], { type: 'image/svg+xml;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const img = new Image();
+      img.onload = () => {
+        const scale = 2;
+        const canvas = document.createElement('canvas');
+        canvas.width = exportW * scale;
+        canvas.height = exportH * scale;
+        const ctx = canvas.getContext('2d');
+        if (ctx) {
+          ctx.scale(scale, scale);
+          ctx.fillStyle = '#ffffff';
+          ctx.fillRect(0, 0, exportW, exportH);
+          ctx.drawImage(img, 0, 0, exportW, exportH);
+          canvas.toBlob((pngBlob) => {
+            if (pngBlob) {
+              const pngUrl = URL.createObjectURL(pngBlob);
+              const a = document.createElement('a');
+              a.href = pngUrl;
+              a.download = `${modelId.replace(/[^a-zA-Z0-9_-]/g, '_')}_${phase}_${formatCompactCtx(contextLen)}_pareto.png`;
+              a.click();
+              URL.revokeObjectURL(pngUrl);
+            }
+            setExportingPng(false);
+          }, 'image/png');
+        } else {
+          setExportingPng(false);
+        }
+        URL.revokeObjectURL(url);
+      };
+      img.onerror = () => {
+        URL.revokeObjectURL(url);
+        setExportingPng(false);
+      };
+      img.src = url;
+    } catch {
+      setExportingPng(false);
+    }
+  }, [
+    viewport.svgRef,
+    result,
+    displayName,
+    modelId,
+    phase,
+    contextLen,
+    engine,
+    kvDtype,
+    selectedGpus,
+    paretoCurves,
+  ]);
 
   // SLA diagnostics
   const parsedSlaMs = useMemo(() => {
@@ -601,15 +808,20 @@ export const ParetoSweepView: React.FC<ParetoSweepViewProps> = ({
           <div className="px-2 py-1 rounded border border-[var(--border-hairline)] bg-[var(--bg-surface)] flex items-center justify-between">
             <BufferedNumberControl
               label={phase === 'decode' ? 'Custom KV' : 'Custom S'}
-              title="Exact context length (synced with Profiler & X-Ray)"
+              title="Exact context length up to 1M (synced with Profiler & X-Ray)"
               value={contextLen}
               min={1}
-              max={131072}
-              widthClass="w-16"
+              max={1048576}
+              widthClass="w-20"
               presets={SEQ_PRESETS}
               onCommit={setContextLen}
             />
           </div>
+          {declaredMaxContext != null && contextLen > declaredMaxContext && (
+            <div className="text-[10px] text-[var(--ink-muted)] leading-snug">
+              Exceeds config max ({formatCompactCtx(declaredMaxContext)}) — analytical extrapolation.
+            </div>
+          )}
         </div>
 
         <div>
@@ -822,9 +1034,12 @@ export const ParetoSweepView: React.FC<ParetoSweepViewProps> = ({
                   <div className="w-px h-3.5 bg-[var(--border-hairline)] mx-0.5" />
                   <button
                     type="button"
-                    onClick={() => viewport.setMode('box')}
+                    onClick={() => {
+                      setArrowMode(false);
+                      viewport.setMode('box');
+                    }}
                     className={`px-1.5 py-0.5 rounded text-[10.5px] font-medium inline-flex items-center gap-1 ${
-                      viewport.mode === 'box'
+                      !arrowMode && viewport.mode === 'box'
                         ? 'bg-[var(--bg-surface)] text-[var(--ink-primary)] shadow-2xs'
                         : 'text-[var(--ink-muted)] hover:text-[var(--ink-primary)]'
                     }`}
@@ -835,9 +1050,12 @@ export const ParetoSweepView: React.FC<ParetoSweepViewProps> = ({
                   </button>
                   <button
                     type="button"
-                    onClick={() => viewport.setMode('pan')}
+                    onClick={() => {
+                      setArrowMode(false);
+                      viewport.setMode('pan');
+                    }}
                     className={`px-1.5 py-0.5 rounded text-[10.5px] font-medium inline-flex items-center gap-1 ${
-                      viewport.mode === 'pan'
+                      !arrowMode && viewport.mode === 'pan'
                         ? 'bg-[var(--bg-surface)] text-[var(--ink-primary)] shadow-2xs'
                         : 'text-[var(--ink-muted)] hover:text-[var(--ink-primary)]'
                     }`}
@@ -846,37 +1064,81 @@ export const ParetoSweepView: React.FC<ParetoSweepViewProps> = ({
                     <Hand className="w-3 h-3" />
                     <span>Pan</span>
                   </button>
+                  <button
+                    type="button"
+                    data-testid="pareto-arrow-mode-btn"
+                    onClick={() => {
+                      setArrowMode((v) => !v);
+                      setDraftArrow(null);
+                    }}
+                    className={`px-1.5 py-0.5 rounded text-[10.5px] font-medium inline-flex items-center gap-1 ${
+                      arrowMode
+                        ? 'bg-[var(--accent-blue)] text-white shadow-2xs'
+                        : 'text-[var(--ink-muted)] hover:text-[var(--ink-primary)]'
+                    }`}
+                    title="Drag directly from one hovered point to another to draw a vertical × speedup arrow"
+                  >
+                    <MoveUpRight className="w-3 h-3" />
+                    <span>Arrow</span>
+                  </button>
                   <div className="w-px h-3.5 bg-[var(--border-hairline)] mx-0.5" />
                   <button
                     type="button"
                     onClick={() => {
-                      const front = (result?.points ?? []).filter((p) => p.is_pareto);
-                      const src = front.length ? front : (result?.points ?? []);
+                      const src = result?.points ?? [];
                       viewport.fitToPoints(
                         src.map((p) => p.tok_s_per_user),
                         src.map((p) => p.tok_s_per_gpu)
                       );
                     }}
                     className="px-1.5 py-0.5 rounded text-[10.5px] text-[var(--ink-secondary)] hover:bg-[var(--bg-surface)] hover:text-[var(--ink-primary)] inline-flex items-center gap-1"
-                    title="Fit viewport tightly to Pareto frontier points"
+                    title="Show all feasible points (including dominated)"
                   >
                     <Maximize2 className="w-3 h-3" />
-                    <span>Fit</span>
+                    <span>All</span>
                   </button>
                   {viewport.isZoomed && (
                     <button
                       type="button"
                       onClick={viewport.reset}
                       className="px-1.5 py-0.5 rounded text-[10.5px] text-[var(--accent-blue)] hover:bg-[var(--bg-surface)] font-medium inline-flex items-center gap-1"
-                      title="Reset zoom to full domain"
+                      title="Reset viewport to fitted Pareto frontier"
                     >
                       <RotateCcw className="w-3 h-3" />
-                      <span>Reset</span>
+                      <span>Fit</span>
                     </button>
                   )}
                 </div>
-                <span className="hidden lg:inline text-[10px] text-[var(--ink-muted)] ml-1">
-                  Drag box to zoom · Shift+drag pan · ⌘/Ctrl+scroll
+
+                {speedupArrows.length > 0 && (
+                  <button
+                    type="button"
+                    data-testid="pareto-clear-arrows-btn"
+                    onClick={() => setSpeedupArrows([])}
+                    className="h-6 px-2 rounded border border-[var(--border-hairline)] bg-[var(--bg-surface)] hover:bg-[#fef2f2] hover:border-[#fca5a5] hover:text-[#991b1b] text-[10.5px] font-medium text-[var(--ink-secondary)] inline-flex items-center gap-1"
+                    title="Clear all drawn speedup arrows"
+                  >
+                    <Trash2 className="w-3 h-3" />
+                    <span>Clear ({speedupArrows.length})</span>
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  data-testid="pareto-download-png-btn"
+                  onClick={handleDownloadChartPng}
+                  disabled={!result || result.points.length === 0 || exportingPng}
+                  className="h-6 px-2 rounded border border-[var(--border-hairline)] bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)] text-[10.5px] font-medium text-[var(--ink-primary)] inline-flex items-center gap-1 disabled:opacity-40"
+                  title="Download 2× HiDPI PNG chart with title, legend, and drawn speedup arrows (ready to paste into slides)"
+                >
+                  <ImageDown className="w-3 h-3" />
+                  <span>{exportingPng ? 'Saving…' : 'Save PNG'}</span>
+                </button>
+
+                <span className="hidden xl:inline text-[10px] text-[var(--ink-muted)] ml-1">
+                  {arrowMode
+                    ? 'Drag from one curve point to another to draw a speedup arrow · Click label to remove'
+                    : 'Drag box to zoom · Shift+drag pan · ⌘/Ctrl+scroll'}
                 </span>
               </div>
 
@@ -914,13 +1176,15 @@ export const ParetoSweepView: React.FC<ParetoSweepViewProps> = ({
                 ref={viewport.svgRef}
                 viewBox={`0 0 ${PLOT_LAYOUT.width} ${PLOT_LAYOUT.height}`}
                 className={`w-full h-auto max-h-[430px] select-none touch-none ${
-                  viewport.mode === 'pan'
+                  arrowMode
+                    ? 'cursor-default'
+                    : viewport.mode === 'pan'
                     ? viewport.isDragging
                       ? 'cursor-grabbing'
                       : 'cursor-grab'
                     : 'cursor-crosshair'
                 }`}
-                {...viewport.handlers}
+                {...(arrowMode ? {} : viewport.handlers)}
               >
                 <defs>
                   <clipPath id="pareto-plot-clip">
@@ -931,6 +1195,39 @@ export const ParetoSweepView: React.FC<ParetoSweepViewProps> = ({
                       height={innerH}
                     />
                   </clipPath>
+                  <marker
+                    id="speedup-arrow-gain"
+                    markerWidth="8"
+                    markerHeight="8"
+                    refX="6.5"
+                    refY="3.5"
+                    orient="auto"
+                    markerUnits="strokeWidth"
+                  >
+                    <path d="M0,0.5 L7,3.5 L0,6.5 z" fill="#059669" />
+                  </marker>
+                  <marker
+                    id="speedup-arrow-loss"
+                    markerWidth="8"
+                    markerHeight="8"
+                    refX="6.5"
+                    refY="3.5"
+                    orient="auto"
+                    markerUnits="strokeWidth"
+                  >
+                    <path d="M0,0.5 L7,3.5 L0,6.5 z" fill="#e11d48" />
+                  </marker>
+                  <marker
+                    id="speedup-arrow-draft"
+                    markerWidth="8"
+                    markerHeight="8"
+                    refX="6.5"
+                    refY="3.5"
+                    orient="auto"
+                    markerUnits="strokeWidth"
+                  >
+                    <path d="M0,0.5 L7,3.5 L0,6.5 z" fill="#2563eb" />
+                  </marker>
                 </defs>
 
                 {/* Gridlines & Ticks */}
@@ -1050,9 +1347,30 @@ export const ParetoSweepView: React.FC<ParetoSweepViewProps> = ({
                       <g
                         key={pt.point_id}
                         className="cursor-pointer"
-                        onMouseEnter={() => setHoveredPt(pt)}
-                        onMouseLeave={() => setHoveredPt((prev) => (prev?.point_id === pt.point_id ? null : prev))}
+                        onPointerEnter={() => {
+                          setHoveredPt(pt);
+                          if (arrowMode && draftArrowRef.current && pt.point_id !== draftArrowRef.current.fromPt.point_id) {
+                            setDraftArrow((prev) => (prev ? { ...prev, toPt: pt } : null));
+                          }
+                        }}
+                        onPointerLeave={() => {
+                          setHoveredPt((prev) => (prev?.point_id === pt.point_id ? null : prev));
+                          if (arrowMode && draftArrowRef.current?.toPt?.point_id === pt.point_id) {
+                            setDraftArrow((prev) => (prev ? { ...prev, toPt: null } : null));
+                          }
+                        }}
+                        onPointerDown={(e) => {
+                          if (!arrowMode || e.button !== 0) return;
+                          e.stopPropagation();
+                          setDraftArrow({
+                            fromPt: pt,
+                            toPt: null,
+                            cursorX: cx,
+                            cursorY: cy,
+                          });
+                        }}
                         onClick={(e) => {
+                          if (arrowMode) return;
                           e.stopPropagation();
                           if (viewport.consumeDidDrag()) return;
                           setFocusedPt(pt);
@@ -1061,6 +1379,8 @@ export const ParetoSweepView: React.FC<ParetoSweepViewProps> = ({
                           }
                         }}
                       >
+                        {/* Invisible hit target so hovering/snapping directly onto points is effortless */}
+                        <circle cx={cx} cy={cy} r={10} fill="transparent" />
                         {renderMarker(pt, cx, cy, color)}
                       </g>
                     );
@@ -1080,6 +1400,169 @@ export const ParetoSweepView: React.FC<ParetoSweepViewProps> = ({
                       {lbl.text}
                     </text>
                   ))}
+
+                  {/* Hover Snap Ring Halo in Arrow Mode (strictly on the exact hovered point!) */}
+                  {arrowMode && hoveredPt && (
+                    <circle
+                      cx={viewport.toSvgX(hoveredPt.tok_s_per_user)}
+                      cy={viewport.toSvgY(hoveredPt.tok_s_per_gpu)}
+                      r={10.5}
+                      fill="none"
+                      stroke="#2563eb"
+                      strokeWidth={1.75}
+                      strokeDasharray="3 2"
+                      className="pointer-events-none"
+                    />
+                  )}
+
+                  {/* Committed Pure-Vertical Speedup Comparison Arrows (transparent text, no white box!) */}
+                  {speedupArrows.map((arr) => {
+                    const fPt = pointsById.get(arr.fromId) ?? arr.fromPt;
+                    const tPt = pointsById.get(arr.toId) ?? arr.toPt;
+                    const x1 = viewport.toSvgX(fPt.tok_s_per_user);
+                    const y1 = viewport.toSvgY(fPt.tok_s_per_gpu);
+                    const x2 = viewport.toSvgX(tPt.tok_s_per_user);
+                    const y2 = viewport.toSvgY(tPt.tok_s_per_gpu);
+                    const xArrow = x2;
+                    const dy = y2 - y1;
+                    const absDy = Math.max(1, Math.abs(dy));
+                    const dirY = dy >= 0 ? 1 : -1;
+                    const trimStart = Math.min(5, absDy * 0.15);
+                    const trimEnd = Math.min(9, absDy * 0.22);
+                    const sy = y1 + dirY * trimStart;
+                    const ey = y2 - dirY * trimEnd;
+                    const { label, isGain } = formatArrowSpeedup(fPt, tPt);
+                    const strokeColor = isGain ? '#059669' : '#e11d48';
+                    const markerId = isGain ? 'url(#speedup-arrow-gain)' : 'url(#speedup-arrow-loss)';
+                    const my = (y1 + y2) / 2;
+                    const placeLeft = xArrow > PLOT_LAYOUT.padL + innerW - 62;
+                    const labelX = placeLeft ? xArrow - 6 : xArrow + 6;
+                    const hitW = Math.max(36, label.length * 6.5 + 8);
+                    return (
+                      <g key={arr.id} data-testid="pareto-speedup-arrow">
+                        {/* Subtle dashed horizontal anchor tick if fromPt & toPt differ in X */}
+                        {Math.abs(x2 - x1) > 4 && (
+                          <line
+                            x1={x1}
+                            y1={y1}
+                            x2={xArrow}
+                            y2={y1}
+                            stroke={strokeColor}
+                            strokeWidth={1}
+                            strokeOpacity={0.45}
+                            strokeDasharray="2.5 2.5"
+                            className="pointer-events-none"
+                          />
+                        )}
+                        {/* Pure vertical speedup shaft */}
+                        <line
+                          x1={xArrow}
+                          y1={sy}
+                          x2={xArrow}
+                          y2={ey}
+                          stroke={strokeColor}
+                          strokeWidth={1.9}
+                          markerEnd={markerId}
+                          className="pointer-events-none"
+                        />
+                        {/* Transparent clickable speedup label (never hides close curves!) */}
+                        <g
+                          className="cursor-pointer"
+                          onPointerDown={(e) => e.stopPropagation()}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setSpeedupArrows((prev) => prev.filter((a) => a.id !== arr.id));
+                          }}
+                        >
+                          <title>{`${fPt.hardware_id.toUpperCase()} ${fPt.strategy_label} B=${fPt.batch_size} → ${tPt.hardware_id.toUpperCase()} ${tPt.strategy_label} B=${tPt.batch_size}: ${label} throughput/GPU (Click to remove)`}</title>
+                          <rect
+                            x={placeLeft ? labelX - hitW : labelX - 2}
+                            y={my - 9}
+                            width={hitW}
+                            height={18}
+                            fill="transparent"
+                          />
+                          <text
+                            x={labelX}
+                            y={my + 3.5}
+                            textAnchor={placeLeft ? 'end' : 'start'}
+                            fontSize="10.5"
+                            fontWeight="700"
+                            fill={strokeColor}
+                            className="font-mono-code"
+                          >
+                            {label}
+                          </text>
+                        </g>
+                      </g>
+                    );
+                  })}
+
+                  {/* Live Draft Pure-Vertical Speedup Arrow while Dragging */}
+                  {draftArrow && (() => {
+                    const x1 = viewport.toSvgX(draftArrow.fromPt.tok_s_per_user);
+                    const y1 = viewport.toSvgY(draftArrow.fromPt.tok_s_per_gpu);
+                    const x2 = draftArrow.toPt
+                      ? viewport.toSvgX(draftArrow.toPt.tok_s_per_user)
+                      : draftArrow.cursorX;
+                    const y2 = draftArrow.toPt
+                      ? viewport.toSvgY(draftArrow.toPt.tok_s_per_gpu)
+                      : draftArrow.cursorY;
+                    const xArrow = x2;
+                    const preview = draftArrow.toPt
+                      ? formatArrowSpeedup(draftArrow.fromPt, draftArrow.toPt)
+                      : null;
+                    const my = (y1 + y2) / 2;
+                    const placeLeft = xArrow > PLOT_LAYOUT.padL + innerW - 62;
+                    const labelX = placeLeft ? xArrow - 6 : xArrow + 6;
+                    return (
+                      <g className="pointer-events-none">
+                        <circle
+                          cx={x1}
+                          cy={y1}
+                          r={8.5}
+                          fill="none"
+                          stroke="#2563eb"
+                          strokeWidth={1.75}
+                        />
+                        {Math.abs(x2 - x1) > 4 && (
+                          <line
+                            x1={x1}
+                            y1={y1}
+                            x2={xArrow}
+                            y2={y1}
+                            stroke="#2563eb"
+                            strokeWidth={1}
+                            strokeOpacity={0.5}
+                            strokeDasharray="2.5 2.5"
+                          />
+                        )}
+                        <line
+                          x1={xArrow}
+                          y1={y1}
+                          x2={xArrow}
+                          y2={y2}
+                          stroke="#2563eb"
+                          strokeWidth={1.9}
+                          strokeDasharray="4 3"
+                          markerEnd="url(#speedup-arrow-draft)"
+                        />
+                        {preview && (
+                          <text
+                            x={labelX}
+                            y={my + 3.5}
+                            textAnchor={placeLeft ? 'end' : 'start'}
+                            fontSize="10.5"
+                            fontWeight="700"
+                            fill="#1d4ed8"
+                            className="font-mono-code"
+                          >
+                            {preview.label}
+                          </text>
+                        )}
+                      </g>
+                    );
+                  })()}
 
                   {/* Marquee Zoom Selection Box */}
                   {viewport.marquee && (

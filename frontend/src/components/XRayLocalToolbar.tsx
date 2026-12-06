@@ -123,22 +123,22 @@ export const XRayLocalToolbar: React.FC<XRayLocalToolbarProps> = ({
           {whatIf.execMode === 'prefill' ? (
             <BufferedNumberControl
               label="S"
-              title="Prompt sequence length"
+              title="Prompt sequence length (up to 1M)"
               value={whatIf.seqLen}
               min={1}
-              max={131072}
-              widthClass="w-11"
+              max={1048576}
+              widthClass="w-14"
               presets={SEQ_PRESETS}
               onCommit={(seqLen) => onWhatIfChange({ ...whatIf, seqLen })}
             />
           ) : (
             <BufferedNumberControl
               label="KV"
-              title="Cached KV context length (S=1 generated token)"
+              title="Cached KV context length (S=1 generated token; up to 1M)"
               value={whatIf.kvLen}
               min={1}
-              max={131072}
-              widthClass="w-11"
+              max={1048576}
+              widthClass="w-14"
               presets={SEQ_PRESETS}
               onCommit={(kvLen) => onWhatIfChange({ ...whatIf, kvLen })}
             />

@@ -41,6 +41,7 @@ import {
   type EvaluatedNodeCost,
 } from '../lib/metricsEval';
 import { getAncestorIds } from '../lib/sourceSync';
+import { copyToClipboard } from '../lib/clipboard';
 
 interface InspectorDetailsProps {
   ir: ModelIR;
@@ -512,10 +513,12 @@ export const InspectorDetails: React.FC<InspectorDetailsProps> = ({
     [ir, whatIf, node, edge, breakdownMetric]
   );
 
-  const handleCopyPath = (text: string) => {
-    navigator.clipboard?.writeText(text).catch(() => {});
-    setCopiedPath(true);
-    setTimeout(() => setCopiedPath(false), 1400);
+  const handleCopyPath = async (text: string) => {
+    const ok = await copyToClipboard(text);
+    if (ok) {
+      setCopiedPath(true);
+      setTimeout(() => setCopiedPath(false), 1400);
+    }
   };
 
   /* ------------------------------------------------------------------------ */

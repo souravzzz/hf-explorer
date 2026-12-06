@@ -203,11 +203,11 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
     const el = scrollRef.current;
     if (!el || !layout) return;
     const padX = 48;
-    const padY = 96; // Reserve breathing room for top badge and bottom floating dock
     const availW = Math.max(240, (containerSize.w || el.clientWidth) - padX);
-    const availH = Math.max(240, (containerSize.h || el.clientHeight) - padY);
-    const s = Math.min(1.15, availW / layout.width, availH / layout.height);
-    setFitScale(Math.max(0.45, s));
+    // Fit the diagram's width cleanly to the viewport instead of letting tall vertical
+    // top-down graphs shrink everything down to unreadable thumbnail scale.
+    const widthFit = availW / Math.max(1, layout.width);
+    setFitScale(Math.max(0.85, Math.min(1.4, widthFit)));
   }, [layout?.width, layout?.height, containerSize.w, containerSize.h]);
 
   // Scroll anchoring after expand/collapse
@@ -236,11 +236,58 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
     }
   }, []);
 
-  // Center node when focused from code click or Model Overview bottleneck jump
+  const lastAutoZoomKeyRef = useRef<string | null>(null);
+
+  // Zoom in comfortably and center node when drilled in from Profiler, code click, or bottleneck jump
   useEffect(() => {
-    if (!selectedNodeId || focusOrigin !== 'code' || !layout) return;
-    centerNodeInView(selectedNodeId);
-  }, [selectedNodeId, focusOrigin, layout, centerNodeInView]);
+    if (!selectedNodeId || focusOrigin !== 'code') {
+      lastAutoZoomKeyRef.current = null;
+      return;
+    }
+    if (!layout) return;
+    const item = layout.nodes.find((n) => n.id === selectedNodeId);
+    if (!item) return;
+
+    const focusKey = `${ir.model.id}:${selectedNodeId}:${layout.width}x${layout.height}`;
+    const alreadyZoomedForNode = lastAutoZoomKeyRef.current?.startsWith(`${ir.model.id}:${selectedNodeId}:`);
+
+    if (!alreadyZoomedForNode) {
+      const el = scrollRef.current;
+      const availW = Math.max(320, (containerSize.w || el?.clientWidth || 800) - 64);
+      const availH = Math.max(260, (containerSize.h || el?.clientHeight || 600) - 110);
+      const isLargeContainer = item.width > 340 || item.height > 200;
+      const safeFit = Math.max(0.1, fitScale);
+      const desiredScale = isLargeContainer
+        ? Math.max(safeFit, Math.min(1.35, (availW * 0.8) / item.width, (availH * 0.72) / item.height))
+        : Math.max(safeFit, 1.35);
+      setZoom((curZ) => {
+        const curEff = curZ * safeFit;
+        const targetEff = Math.max(curEff, desiredScale);
+        return Math.min(3.0 / safeFit, targetEff / safeFit);
+      });
+    }
+    lastAutoZoomKeyRef.current = focusKey;
+
+    let raf2 = 0;
+    const raf1 = window.requestAnimationFrame(() => {
+      raf2 = window.requestAnimationFrame(() => {
+        centerNodeInView(selectedNodeId);
+      });
+    });
+    return () => {
+      window.cancelAnimationFrame(raf1);
+      if (raf2) window.cancelAnimationFrame(raf2);
+    };
+  }, [
+    ir.model.id,
+    selectedNodeId,
+    focusOrigin,
+    layout,
+    fitScale,
+    containerSize.w,
+    containerSize.h,
+    centerNodeInView,
+  ]);
 
   const stepZoomIn = useCallback(() => {
     setZoom((z) => {

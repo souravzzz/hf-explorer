@@ -12,6 +12,7 @@ import type { ModelIR } from '../types/ir';
 import type { EvalResult, HardwareSpec, OpCost } from '../types/perf';
 import { boundColor, isSyntheticCollective } from '../lib/perfApi';
 import { formatBytes, formatFlops } from '../lib/metricsEval';
+import { copyToClipboard } from '../lib/clipboard';
 
 interface OpSolInspectorProps {
   ir: ModelIR;
@@ -97,11 +98,13 @@ export const OpSolInspector: React.FC<OpSolInspectorProps> = ({
   ];
   const maxBoundS = Math.max(selectedOp.t_total_s, 1e-12);
 
-  const handleCopyFormula = () => {
+  const handleCopyFormula = async () => {
     if (!selectedOp.formula) return;
-    navigator.clipboard?.writeText(selectedOp.formula);
-    setCopiedFormula(true);
-    window.setTimeout(() => setCopiedFormula(false), 1600);
+    const ok = await copyToClipboard(selectedOp.formula);
+    if (ok) {
+      setCopiedFormula(true);
+      window.setTimeout(() => setCopiedFormula(false), 1600);
+    }
   };
 
   const hasOrigins = selectedOp.origin_node_ids.length > 0;

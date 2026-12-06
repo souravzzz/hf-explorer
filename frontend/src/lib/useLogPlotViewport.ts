@@ -223,6 +223,21 @@ export function useLogPlotViewport(params: {
     (clientX: number, clientY: number): { x: number; y: number } | null => {
       const el = svgRef.current;
       if (!el) return null;
+      // Use native SVG CTM so preserveAspectRatio letterboxing (e.g. w-full + max-h) is exact!
+      const ctm = el.getScreenCTM?.();
+      if (ctm) {
+        try {
+          const pt = el.createSVGPoint();
+          pt.x = clientX;
+          pt.y = clientY;
+          const svgPt = pt.matrixTransform(ctm.inverse());
+          if (Number.isFinite(svgPt.x) && Number.isFinite(svgPt.y)) {
+            return { x: svgPt.x, y: svgPt.y };
+          }
+        } catch {
+          // fall back below
+        }
+      }
       const rect = el.getBoundingClientRect();
       if (rect.width <= 0 || rect.height <= 0) return null;
       return {

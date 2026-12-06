@@ -38,6 +38,7 @@ import {
   pinCompositeKey,
 } from '../lib/perfApi';
 import { formatBytes, formatFlops } from '../lib/metricsEval';
+import { copyToClipboard } from '../lib/clipboard';
 import {
   formatLogTick,
   useLogPlotViewport,
@@ -401,7 +402,7 @@ export const PerfProfilerView: React.FC<PerfProfilerViewProps> = ({
     }
   };
 
-  const handleCopyCli = () => {
+  const handleCopyCli = async () => {
     if (!evalResult) return;
     const cmd = buildPerfCliCommand({
       modelId: evalResult.model_id,
@@ -410,9 +411,11 @@ export const PerfProfilerView: React.FC<PerfProfilerViewProps> = ({
       parallel: evalResult.parallel,
       workload: evalResult.workload,
     });
-    navigator.clipboard?.writeText(cmd);
-    setCopiedCli(true);
-    window.setTimeout(() => setCopiedCli(false), 1800);
+    const ok = await copyToClipboard(cmd);
+    if (ok) {
+      setCopiedCli(true);
+      window.setTimeout(() => setCopiedCli(false), 1800);
+    }
   };
 
   const cap = evalResult?.capacity ?? null;
@@ -570,11 +573,11 @@ export const PerfProfilerView: React.FC<PerfProfilerViewProps> = ({
               <>
                 <BufferedNumberControl
                   label="S"
-                  title="Prompt sequence length"
+                  title="Prompt sequence length (up to 1M)"
                   value={whatIf.seqLen}
                   min={1}
-                  max={131072}
-                  widthClass="w-11"
+                  max={1048576}
+                  widthClass="w-14"
                   presets={SEQ_PRESETS}
                   onCommit={(seqLen) => onWhatIfChange({ ...whatIf, seqLen })}
                 />
@@ -593,11 +596,11 @@ export const PerfProfilerView: React.FC<PerfProfilerViewProps> = ({
             ) : (
               <BufferedNumberControl
                 label="KV"
-                title="Cached KV context length (S=1 generated token)"
+                title="Cached KV context length (S=1 generated token; up to 1M)"
                 value={whatIf.kvLen}
                 min={1}
-                max={131072}
-                widthClass="w-11"
+                max={1048576}
+                widthClass="w-14"
                 presets={SEQ_PRESETS}
                 onCommit={(kvLen) => onWhatIfChange({ ...whatIf, kvLen })}
               />

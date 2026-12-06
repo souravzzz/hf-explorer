@@ -21,17 +21,20 @@ export const SEQ_PRESETS: { label: string; value: number }[] = [
   { label: '32K', value: 32768 },
   { label: '64K', value: 65536 },
   { label: '128K', value: 131072 },
+  { label: '256K', value: 262144 },
+  { label: '512K', value: 524288 },
+  { label: '1M', value: 1048576 },
 ];
 
 export const PREFIX_PRESETS: { label: string; value: number }[] = [
   { label: '0', value: 0 },
-  { label: '512', value: 512 },
   { label: '1K', value: 1024 },
-  { label: '2K', value: 2048 },
   { label: '4K', value: 4096 },
-  { label: '8K', value: 8192 },
   { label: '16K', value: 16384 },
   { label: '32K', value: 32768 },
+  { label: '128K', value: 131072 },
+  { label: '256K', value: 262144 },
+  { label: '512K', value: 524288 },
 ];
 
 /**
