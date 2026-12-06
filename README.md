@@ -49,4 +49,9 @@ uv run pytest
 npm --prefix frontend run build
 ```
 
-See [docs/byhand-research.md](docs/byhand-research.md) for preserved ByHand Pro & ByHand Library (`<flowml>`) analysis for future Phase 4 (Micro Operator Matrix-Geometry Lab).
+## Design & Architecture Docs
+
+- [docs/architecture-principles.md](docs/architecture-principles.md) — Core architectural laws, lessons learned from HuggingArch, and anti-patterns to avoid.
+- [docs/execution-ir-and-perf-design.md](docs/execution-ir-and-perf-design.md) — `ExecutionIR`, minimal parallelism compiler seam, `vLLM` fusion/sharding policy, `B200`/`MI355X` hardware specs, pluggable SoL cost model, YAML experiment specs, and Tracer Bullet roadmap.
+- [docs/ui-ux-workbench-design.md](docs/ui-ux-workbench-design.md) — Cross-tab performance profiling & Pareto exploration UI/UX architecture.
+- [docs/byhand-research.md](docs/byhand-research.md) — Preserved ByHand Pro & ByHand Library (`<flowml>`) analysis for future Phase 4 (Micro Operator Matrix-Geometry Lab).

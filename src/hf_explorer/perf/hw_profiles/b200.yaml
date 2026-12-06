@@ -1,0 +1,22 @@
+id: b200
+display_name: "NVIDIA B200 (SXM)"
+vendor: nvidia
+arch_family: cuda_sm100
+hbm_gb: 192
+hbm_bw_gbps: 8000
+peak_tflops:
+  fp32: 80
+  bf16: 2250
+  fp16: 2250
+  fp8: 4500
+  int8: 4500
+  fp4: 9000
+scale_up_domain_size: 8
+scale_up_bw_gbps: 900
+in_network_reduction: true
+scale_out_bw_gbps: 50
+intra_hop_latency_us: 2.0
+inter_hop_latency_us: 6.4
+launch_floor_us: 1.0
+tdp_w: 1000
+notes: "Dense Tensor Core peaks; NVLink 5 900 GB/s per-direction scale-up with NVLS in-network reduction; 400Gb/s IB scale-out."

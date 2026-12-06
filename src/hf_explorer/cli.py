@@ -6,12 +6,19 @@ import threading
 import time
 import webbrowser
 from pathlib import Path
+from typing import Literal
 
 import click
 import uvicorn
 
 from .cache import IRCache
-from .resolver import list_presets
+from .perf import (
+    WorkloadPoint,
+    evaluate_model_ir,
+    list_hardware,
+    load_hardware,
+)
+from .resolver import list_presets, normalize_model_target
 from .server import create_app
 from .tracer import trace_model
 
@@ -105,6 +112,139 @@ def presets_cmd() -> None:
             click.echo(
                 f"  {p.id:<20} {p.approx_params:<19} {p.precision:<12} {p.attention_kind:<26} {p.routing_summary}"
             )
+
+
+@main.command("hardware")
+def hardware_cmd() -> None:
+    """List built-in analytical hardware profiles."""
+    click.echo(f"{'ID':<12} {'Name':<24} {'HBM':<10} {'BW':<11} {'BF16':<10} {'FP8':<10} {'FP4':<10} {'Scale-Up':<14}")
+    click.echo("-" * 105)
+    for hw in list_hardware():
+        bf16 = hw.peak_tflops.get("bf16", 0)
+        fp8 = hw.peak_tflops.get("fp8", 0)
+        fp4 = hw.peak_tflops.get("fp4", 0)
+        click.echo(
+            f"{hw.id:<12} {hw.display_name:<24} {hw.hbm_gb:>5.0f} GB   "
+            f"{hw.hbm_bw_gbps/1000:>5.1f} TB/s  "
+            f"{bf16:>6.0f} TF  {fp8:>6.0f} TF  {fp4:>6.0f} TF  "
+            f"{hw.scale_up_domain_size}x @ {hw.scale_up_bw_gbps:.0f} GB/s"
+        )
+
+
+@main.command("perf")
+@click.argument("model")
+@click.option("--hw", default="b200", show_default=True, help="Hardware ID (b200, mi355x) or YAML path.")
+@click.option("--mode", type=click.Choice(["prefill", "decode"]), default="decode", show_default=True)
+@click.option("-B", "--batch", default=1, show_default=True, type=int, help="Batch size.")
+@click.option("-S", "--seq", default=4096, show_default=True, type=int, help="Prompt / sequence length.")
+@click.option("--kv", default=4096, show_default=True, type=int, help="Cached KV length (decode).")
+@click.option("--prefix", default=0, show_default=True, type=int, help="Prefix-cache hit length (prefill).")
+@click.option("--kv-dtype", default=None, help="Optional KV cache dtype override (e.g. fp8_e4m3, bfloat16).")
+@click.option("--cost-model", default="sol_roofline", show_default=True, help="Built-in name or 'module:Class' plugin.")
+@click.option("--breakdown", type=click.Choice(["summary", "stages", "ops"]), default="summary", show_default=True)
+@click.option("--format", "out_format", type=click.Choice(["table", "json"]), default="table", show_default=True)
+@click.option("--revision", default="main", show_default=True, help="Hub revision.")
+@click.option("--no-safetensors-meta", is_flag=True, help="Skip remote safetensors header probing.")
+def perf_cmd(
+    model: str,
+    hw: str,
+    mode: str,
+    batch: int,
+    seq: int,
+    kv: int,
+    prefix: int,
+    kv_dtype: str | None,
+    cost_model: str,
+    breakdown: str,
+    out_format: str,
+    revision: str,
+    no_safetensors_meta: bool,
+) -> None:
+    """Evaluate single-point analytical SoL performance projection for MODEL."""
+    norm_target, norm_rev = normalize_model_target(model, revision)
+    cache = IRCache()
+    cache_key = (norm_target, norm_rev, 1, 16, not no_safetensors_meta)
+    ir = cache.get(cache_key)
+    if ir is None:
+        ir = trace_model(
+            norm_target,
+            revision=norm_rev,
+            batch_size=1,
+            seq_len=16,
+            fetch_safetensors_meta=not no_safetensors_meta,
+        )
+        cache.put(cache_key, ir)
+
+    hw_spec = load_hardware(hw)
+    phase_lit: Literal["prefill", "decode"] = "prefill" if mode == "prefill" else "decode"
+    point = WorkloadPoint(
+        phase=phase_lit,
+        batch_size=batch,
+        seq_len=seq,
+        kv_len=kv,
+        prefix_len=prefix,
+        kv_dtype=kv_dtype,
+    )
+    res = evaluate_model_ir(ir, hw_spec, point, cost_model=cost_model)
+
+    if out_format == "json":
+        click.echo(res.model_dump_json(indent=2))
+        return
+
+    click.echo(
+        f"{res.display_name} ({res.model_type}) on {res.hardware_name} | "
+        f"engine={res.engine} cost_model={res.cost_model} | "
+        f"{mode} B={batch} S={seq} KV={kv}" + (f" prefix={prefix}" if prefix else "")
+    )
+    cap = res.capacity
+    click.echo(
+        f"HBM: {cap.total_used_bytes/(1024**3):.1f} / {cap.total_hbm_bytes/(1024**3):.1f} GiB "
+        f"({cap.utilization_pct:.1f}%) | "
+        f"weights={cap.resident_weight_bytes/(1024**3):.1f} GiB, "
+        f"kv={cap.kv_cache_bytes/(1024**3):.2f} GiB, "
+        f"state={cap.recurrent_state_bytes/(1024**3):.2f} GiB, "
+        f"act_peak={cap.activation_peak_bytes/(1024**3):.2f} GiB | "
+        f"max_decode_B={cap.max_decode_batch_total}"
+    )
+    if res.refusal is not None:
+        click.echo(f"REFUSED [{res.refusal.code}]: {res.refusal.message}")
+        return
+    assert res.step is not None
+    st = res.step
+    lat_str = f"TTFT={st.ttft_ms:.2f} ms" if st.ttft_ms is not None else f"TPOT={st.tpot_ms:.2f} ms"
+    click.echo(
+        f"Projection: {lat_str} | {st.tok_s_per_user:.1f} tok/s/user | "
+        f"{st.tok_s_per_gpu:.1f} tok/s/GPU | "
+        f"bound={st.dominant_bound} | "
+        f"AI={st.arithmetic_intensity:.1f} FLOPs/B | "
+        f"launches={st.launches_per_step}"
+    )
+    t_tot = max(st.t_step_s, 1e-12)
+    b_parts = "  ".join(
+        f"{k}={v*1e3:.2f}ms ({v/t_tot*100:.0f}%)"
+        for k, v in st.time_by_bound_s.items()
+        if v > 0
+    )
+    if b_parts:
+        click.echo(f"Time by bound: {b_parts}")
+
+    if breakdown in ("stages", "ops"):
+        click.echo("\nStages:")
+        for sc in res.stages:
+            pct = (sc.t_total_s / t_tot * 100.0) if t_tot > 0 else 0.0
+            click.echo(
+                f"  {sc.stage_id:<24} x{sc.repeat_count:<3} "
+                f"{sc.t_total_s*1e3:>8.3f} ms ({pct:>5.1f}%)  "
+                f"FLOPs={sc.total_flops/1e12:>6.2f} TF  HBM={sc.total_hbm_bytes/1e9:>6.2f} GB"
+            )
+            if breakdown == "ops":
+                for oc in sc.op_costs:
+                    op_ms = oc.t_total_s * sc.repeat_count * 1e3
+                    op_pct = (oc.t_total_s * sc.repeat_count / t_tot * 100.0) if t_tot > 0 else 0.0
+                    click.echo(
+                        f"    {oc.role:<18} {oc.display_label:<22} "
+                        f"{op_ms:>7.3f} ms ({op_pct:>4.1f}%) [{oc.bound_by:<7}] {oc.per_rank_shape}"
+                    )
 
 
 @main.group("cache")
