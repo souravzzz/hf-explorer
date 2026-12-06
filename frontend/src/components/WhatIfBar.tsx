@@ -45,6 +45,8 @@ const OVERLAY_OPTIONS: { id: OverlayMode; label: string }[] = [
   { id: 'flops', label: 'FLOPs' },
   { id: 'kv', label: 'KV / State' },
   { id: 'dtype', label: 'Dtype' },
+  { id: 'latency', label: 'Latency' },
+  { id: 'bound', label: 'Bound-By' },
 ];
 
 const BATCH_PRESETS = [1, 4, 8, 16, 32, 64, 128];

@@ -24,6 +24,18 @@ from .cache import (
     IRCache,
     RecentModelSummary,
 )
+from .perf import (
+    EvalResult,
+    HardwareSpec,
+    ParallelConfig,
+    SweepResult,
+    SweepSpec,
+    WorkloadPoint,
+    evaluate_model_ir,
+    list_engines,
+    list_hardware,
+    run_sweep,
+)
 from .progress import ProgressEvent, TraceCancelledError
 from .resolver import list_presets, normalize_model_target
 from .schema import ModelIR, PresetSummary
@@ -54,6 +66,36 @@ class PresetsResponse(BaseModel):
     transformers_version: str = transformers.__version__
     presets: list[PresetSummary]
     recent: list[RecentModelSummary] = Field(default_factory=list)
+
+
+class EngineSummary(BaseModel):
+    engine: str
+    display_name: str
+    version_note: str
+
+
+class PerfMetaResponse(BaseModel):
+    hardware: list[HardwareSpec]
+    engines: list[EngineSummary]
+
+
+class PerfEvaluateRequest(BaseModel):
+    target: str
+    revision: str = "main"
+    fetch_safetensors_meta: bool = True
+    hardware_id: str = "b200"
+    engine: str = "vllm"
+    cost_model: str = "sol_roofline"
+    parallel: ParallelConfig = Field(default_factory=ParallelConfig)
+    workload: WorkloadPoint = Field(default_factory=WorkloadPoint)
+    include_fusion_delta: bool = True
+
+
+class PerfSweepRequest(BaseModel):
+    target: str
+    revision: str = "main"
+    fetch_safetensors_meta: bool = True
+    spec: SweepSpec = Field(default_factory=SweepSpec)
 
 
 def _format_sse(event: str, payload: dict[str, Any]) -> str:
@@ -128,6 +170,64 @@ def create_app(
         if target:
             return cache.remove(target, revision=revision)
         return cache.clear()
+
+    @app.get("/api/perf/hardware", response_model=PerfMetaResponse)
+    def get_perf_hardware() -> PerfMetaResponse:
+        return PerfMetaResponse(
+            hardware=list_hardware(),
+            engines=[
+                EngineSummary(
+                    engine=e.engine,
+                    display_name=e.display_name or e.engine,
+                    version_note=e.version_note,
+                )
+                for e in list_engines()
+            ],
+        )
+
+    def _get_or_trace_cached_ir(target: str, revision: str, fetch_safetensors_meta: bool) -> ModelIR:
+        norm_target, norm_rev = normalize_model_target(target, revision)
+        # Prefer exact cache key, then fallback to alternate fetch_safetensors_meta flag if cached
+        for st_flag in (fetch_safetensors_meta, not fetch_safetensors_meta):
+            cached = cache.get((norm_target, norm_rev, 1, 16, st_flag))
+            if cached is not None:
+                return cached
+        try:
+            ir = trace_model(
+                norm_target,
+                revision=norm_rev,
+                batch_size=1,
+                seq_len=16,
+                fetch_safetensors_meta=fetch_safetensors_meta,
+            )
+        except Exception as exc:
+            raise _format_trace_http_error(norm_target, exc)
+        cache.put((norm_target, norm_rev, 1, 16, fetch_safetensors_meta), ir)
+        return ir
+
+    @app.post("/api/perf/evaluate", response_model=EvalResult)
+    def post_perf_evaluate(req: PerfEvaluateRequest) -> EvalResult:
+        ir = _get_or_trace_cached_ir(req.target, req.revision, req.fetch_safetensors_meta)
+        try:
+            return evaluate_model_ir(
+                ir,
+                req.hardware_id,
+                req.workload,
+                engine=req.engine,
+                parallel=req.parallel,
+                cost_model=req.cost_model,
+                include_fusion_delta=req.include_fusion_delta,
+            )
+        except (KeyError, ValueError, TypeError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.post("/api/perf/sweep", response_model=SweepResult)
+    def post_perf_sweep(req: PerfSweepRequest) -> SweepResult:
+        ir = _get_or_trace_cached_ir(req.target, req.revision, req.fetch_safetensors_meta)
+        try:
+            return run_sweep(ir, req.spec)
+        except (KeyError, ValueError, TypeError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
 
     @app.get("/api/presets", response_model=PresetsResponse)
     def get_presets() -> PresetsResponse:

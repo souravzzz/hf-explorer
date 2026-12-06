@@ -16,12 +16,26 @@ import { ModelPicker } from './components/ModelPicker';
 import { ModelCatalog } from './components/ModelCatalog';
 import { DiagramCanvas } from './components/DiagramCanvas';
 import { RightInspector, type InspectorTab } from './components/RightInspector';
+import { PerfContextStrip } from './components/PerfContextStrip';
+import { PerfProfilerView } from './components/PerfProfilerView';
+import { ParetoSweepView } from './components/ParetoSweepView';
 import {
   TraceProgressModal,
   type TraceProgressState,
 } from './components/TraceProgressModal';
 import { getAncestorIds, mapCodeLineToNode, mapNodeToCode } from './lib/sourceSync';
 import { streamTraceProgress, TraceStreamError } from './lib/traceStream';
+import { evaluatePerf, fetchPerfMetadata } from './lib/perfApi';
+import {
+  DEFAULT_PARALLEL_CONFIG,
+  type EvalResult,
+  type HardwareSpec,
+  type OpCost,
+  type ParallelConfig,
+  type PerfDeploymentState,
+  type SweepPoint,
+  type WorkspaceTab,
+} from './types/perf';
 
 const RECENT_STORAGE_KEY = 'hf-explorer:recent-models:v1';
 
@@ -100,6 +114,9 @@ function readInitialUrlParams(): {
   model: string | null;
   revision: string;
   whatIf: WhatIfState;
+  tab: WorkspaceTab;
+  hw: string;
+  engine: 'vllm' | 'eager';
 } {
   const defaults: WhatIfState = {
     execMode: 'prefill',
@@ -108,13 +125,17 @@ function readInitialUrlParams(): {
     kvLen: 4096,
   };
   if (typeof window === 'undefined') {
-    return { model: null, revision: 'main', whatIf: defaults };
+    return { model: null, revision: 'main', whatIf: defaults, tab: 'xray', hw: 'b200', engine: 'vllm' };
   }
   const sp = new URLSearchParams(window.location.search);
   const model = sp.get('model')?.trim() || null;
   const revision = sp.get('rev')?.trim() || 'main';
   const modeParam = sp.get('mode');
   const execMode: ExecMode = modeParam === 'decode' ? 'decode' : 'prefill';
+  const tabParam = sp.get('tab');
+  const tab: WorkspaceTab = tabParam === 'perf' || tabParam === 'sweep' ? tabParam : 'xray';
+  const hw = sp.get('hw')?.trim() || 'b200';
+  const engine: 'vllm' | 'eager' = sp.get('eng') === 'eager' ? 'eager' : 'vllm';
   const parseClamped = (key: string, fallback: number, min: number, max: number) => {
     const v = parseInt(sp.get(key) || '', 10);
     return Number.isFinite(v) ? Math.max(min, Math.min(max, v)) : fallback;
@@ -122,6 +143,9 @@ function readInitialUrlParams(): {
   return {
     model,
     revision,
+    tab,
+    hw,
+    engine,
     whatIf: {
       execMode,
       batchSize: parseClamped('b', defaults.batchSize, 1, 512),
@@ -178,6 +202,115 @@ export const App: React.FC = () => {
 
   // Live Prefill / Decode What-If state (no global weight precision override!)
   const [whatIf, setWhatIf] = useState<WhatIfState>(initialUrl.whatIf);
+
+  // Cross-tab Analytical Performance Workbench state
+  const [workspaceTab, setWorkspaceTab] = useState<WorkspaceTab>(initialUrl.tab);
+  const [hardwareList, setHardwareList] = useState<HardwareSpec[]>([]);
+  const [perfDeployment, setPerfDeployment] = useState<PerfDeploymentState>({
+    hardwareId: initialUrl.hw,
+    engine: initialUrl.engine,
+    parallel: DEFAULT_PARALLEL_CONFIG,
+    prefixLen: 0,
+    kvDtype: null,
+  });
+  const [perfEval, setPerfEval] = useState<EvalResult | null>(null);
+  const [perfEvalLoading, setPerfEvalLoading] = useState<boolean>(false);
+  const [perfEvalError, setPerfEvalError] = useState<string | null>(null);
+  const [selectedExecOpId, setSelectedExecOpId] = useState<string | null>(null);
+
+  useEffect(() => {
+    fetchPerfMetadata()
+      .then((meta) => setHardwareList(meta.hardware))
+      .catch(() => {
+        // Non-fatal; fallback hardware list is built into PerfContextStrip
+      });
+  }, []);
+
+  const isCurrentModelMoE = useMemo(() => {
+    if (!ir) return false;
+    return (
+      ir.model.named_axes.some((a) => a.symbol === 'E' && a.value > 1) ||
+      ir.nodes.some((n) => n.metrics.moe_num_experts > 1)
+    );
+  }, [ir]);
+
+  // Reset parallelism to 1x when switching to a different model so stale EP/TP doesn't confuse a dense model
+  const prevModelIdRef = useRef<string | null>(null);
+  useEffect(() => {
+    const curId = ir?.model.id ?? null;
+    if (curId && prevModelIdRef.current && curId !== prevModelIdRef.current) {
+      setPerfDeployment((prev) => ({ ...prev, parallel: DEFAULT_PARALLEL_CONFIG }));
+      setSelectedExecOpId(null);
+    }
+    prevModelIdRef.current = curId;
+  }, [ir?.model.id]);
+
+  // Debounced live single-point SoL evaluation against cached ModelIR
+  useEffect(() => {
+    if (!ir) {
+      setPerfEval(null);
+      return;
+    }
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => {
+      setPerfEvalLoading(true);
+      setPerfEvalError(null);
+      evaluatePerf({
+        target: ir.model.id,
+        revision: activeRevision,
+        hardwareId: perfDeployment.hardwareId,
+        engine: perfDeployment.engine,
+        parallel: perfDeployment.parallel,
+        workload: {
+          phase: whatIf.execMode,
+          batch_size: whatIf.batchSize,
+          seq_len: whatIf.seqLen,
+          kv_len: whatIf.kvLen,
+          prefix_len: perfDeployment.prefixLen,
+          output_tokens: 512,
+          kv_dtype: perfDeployment.kvDtype,
+          ep_load_factor: 1.0,
+          gpu_memory_fraction: 0.9,
+        },
+        includeFusionDelta: true,
+        signal: controller.signal,
+      })
+        .then((res) => {
+          if (!controller.signal.aborted) {
+            setPerfEval(res);
+            setPerfEvalLoading(false);
+          }
+        })
+        .catch((err) => {
+          if (!controller.signal.aborted) {
+            setPerfEvalError(err instanceof Error ? err.message : String(err));
+            setPerfEvalLoading(false);
+          }
+        });
+    }, 90);
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [ir, activeRevision, whatIf, perfDeployment]);
+
+  // Sync workspace tab & hardware/engine into URL query string
+  useEffect(() => {
+    if (typeof window === 'undefined' || !ir) return;
+    const url = new URL(window.location.href);
+    if (workspaceTab !== 'xray') {
+      url.searchParams.set('tab', workspaceTab);
+    } else {
+      url.searchParams.delete('tab');
+    }
+    url.searchParams.set('hw', perfDeployment.hardwareId);
+    if (perfDeployment.engine !== 'vllm') {
+      url.searchParams.set('eng', perfDeployment.engine);
+    } else {
+      url.searchParams.delete('eng');
+    }
+    window.history.replaceState({}, '', url.toString());
+  }, [ir, workspaceTab, perfDeployment.hardwareId, perfDeployment.engine]);
 
   const refreshCatalogMeta = useCallback(async () => {
     try {
@@ -691,6 +824,106 @@ export const App: React.FC = () => {
     setExpandedIds(new Set());
   }, []);
 
+  // Cross-tab investigation handlers
+  const handleSelectPerfOp = useCallback(
+    (op: OpCost) => {
+      setSelectedExecOpId(op.exec_op_id);
+      const origin = op.origin_node_ids[0];
+      if (origin && ir) {
+        setSelectedEdge(null);
+        setSelectedNodeId(origin);
+        setFocusOrigin('diagram');
+        syncCodeToNode(origin);
+      }
+    },
+    [ir, syncCodeToNode]
+  );
+
+  const handleRevealInXRay = useCallback(
+    (originNodeId: string) => {
+      setWorkspaceTab('xray');
+      handleJumpToNode(originNodeId);
+    },
+    [handleJumpToNode]
+  );
+
+  const handleOpenCodeForPerfNode = useCallback(
+    (originNodeId: string) => {
+      setSelectedNodeId(originNodeId);
+      handleOpenCodeForNode(originNodeId);
+    },
+    [handleOpenCodeForNode]
+  );
+
+  const handleInspectSweepPoint = useCallback(
+    (pt: SweepPoint, targetTab: 'perf' | 'xray') => {
+      setPerfDeployment((prev) => ({
+        ...prev,
+        hardwareId: pt.hardware_id,
+        engine: pt.engine === 'eager' ? 'eager' : 'vllm',
+        parallel: pt.parallel,
+        kvDtype: pt.kv_dtype,
+      }));
+      setWhatIf((prev) => ({
+        ...prev,
+        execMode: pt.phase,
+        batchSize: Math.max(1, pt.batch_size),
+        seqLen: pt.seq_len,
+        kvLen: pt.kv_len,
+      }));
+      setWorkspaceTab(targetTab);
+    },
+    []
+  );
+
+  const handleQuickApplyParallel = useCallback((parallel: ParallelConfig) => {
+    setPerfDeployment((prev) => ({ ...prev, parallel }));
+  }, []);
+
+  const handleQuickSwitchHardware = useCallback((hardwareId: string) => {
+    setPerfDeployment((prev) => ({ ...prev, hardwareId }));
+  }, []);
+
+  const handleToggleEngine = useCallback(() => {
+    setPerfDeployment((prev) => ({ ...prev, engine: prev.engine === 'vllm' ? 'eager' : 'vllm' }));
+  }, []);
+
+  // Global cross-tab keyboard shortcuts (1/2/3 tabs, F toggle vLLM/Eager, G reveal selected op in X-Ray)
+  useEffect(() => {
+    if (!ir) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      if (e.key === '1') {
+        setWorkspaceTab('xray');
+      } else if (e.key === '2') {
+        setWorkspaceTab('perf');
+      } else if (e.key === '3') {
+        setWorkspaceTab('sweep');
+      } else if (e.key === 'f' || e.key === 'F') {
+        handleToggleEngine();
+      } else if ((e.key === 'g' || e.key === 'G') && workspaceTab === 'perf' && selectedNodeId) {
+        handleRevealInXRay(selectedNodeId);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [ir, workspaceTab, selectedNodeId, handleToggleEngine, handleRevealInXRay]);
+
+  const activeHardwareSpec = useMemo(
+    () => hardwareList.find((h) => h.id === perfDeployment.hardwareId) ?? null,
+    [hardwareList, perfDeployment.hardwareId]
+  );
+
   const selectedNode = useMemo(() => {
     if (!ir || !selectedNodeId) return null;
     return ir.nodes.find((n) => n.id === selectedNodeId) ?? null;
@@ -719,6 +952,19 @@ export const App: React.FC = () => {
         onGoHome={handleGoHome}
       />
 
+      {ir && (
+        <PerfContextStrip
+          activeTab={workspaceTab}
+          onChangeTab={setWorkspaceTab}
+          hardwareList={hardwareList}
+          deployment={perfDeployment}
+          onChangeDeployment={setPerfDeployment}
+          isMoE={isCurrentModelMoE}
+          evalResult={perfEval}
+          evalLoading={perfEvalLoading}
+        />
+      )}
+
       {error && (
         <div className="px-4 py-2 bg-[#fef2f2] border-b border-[#fecaca] text-xs text-[#991b1b] flex items-center justify-between shrink-0">
           <span>{error}</span>
@@ -732,36 +978,67 @@ export const App: React.FC = () => {
         </div>
       )}
 
-      {/* Main Two-Pane Vertical Split Workbench */}
+      {/* Main Workspace (X-Ray | Perf & Roofline | Sweep & Pareto) */}
       <main className="flex-1 flex min-h-0 overflow-hidden relative">
         {ir ? (
-          <>
-            {/* Left Pane: Full-Height Vertical Model X-Ray Canvas */}
-            <section className="flex-1 h-full min-w-0 overflow-hidden">
-              <DiagramCanvas
-                ir={ir}
-                expandedIds={expandedIds}
-                selectedNodeId={selectedNodeId}
-                selectedEdge={selectedEdge}
-                focusOrigin={focusOrigin}
-                rawOps={rawOps}
-                overlay={overlay}
-                whatIf={whatIf}
-                inspectorOpen={inspectorOpen}
-                disabled={loading}
-                onSelectNode={handleSelectNodeFromDiagram}
-                onSelectEdge={handleSelectEdge}
-                onJumpToNode={handleJumpToNode}
-                onToggleExpand={handleToggleExpand}
-                onCollapseContainer={handleCollapseContainer}
-                onToggleInspectorOpen={handleToggleInspectorOpen}
-                onOpenInspectorTab={handleOpenInspectorTab}
-                onToggleInspectorTab={handleToggleInspectorTab}
-                onFlipInspectorTab={handleFlipInspectorTab}
-                onExpandAll={handleExpandOneLevel}
-                onCollapseAll={handleCollapseAll}
-              />
-            </section>
+          workspaceTab === 'sweep' ? (
+            <ParetoSweepView
+              modelId={ir.model.id}
+              revision={activeRevision}
+              isMoE={isCurrentModelMoE}
+              phase={whatIf.execMode}
+              engine={perfDeployment.engine}
+              kvDtype={perfDeployment.kvDtype}
+              hardwareList={hardwareList}
+              onInspectPoint={handleInspectSweepPoint}
+            />
+          ) : (
+            <>
+              {/* Left Pane: Architecture X-Ray OR Perf & Roofline Profiler */}
+              <section className="flex-1 h-full min-w-0 overflow-hidden">
+                {workspaceTab === 'perf' ? (
+                  <PerfProfilerView
+                    evalResult={perfEval}
+                    loading={perfEvalLoading}
+                    error={perfEvalError}
+                    hardwareSpec={activeHardwareSpec}
+                    deployment={perfDeployment}
+                    isMoE={isCurrentModelMoE}
+                    selectedExecOpId={selectedExecOpId}
+                    onSelectOp={handleSelectPerfOp}
+                    onRevealInXRay={handleRevealInXRay}
+                    onOpenCodeForNode={handleOpenCodeForPerfNode}
+                    onQuickApplyParallel={handleQuickApplyParallel}
+                    onQuickSwitchHardware={handleQuickSwitchHardware}
+                    onToggleEngine={handleToggleEngine}
+                  />
+                ) : (
+                  <DiagramCanvas
+                    ir={ir}
+                    expandedIds={expandedIds}
+                    selectedNodeId={selectedNodeId}
+                    selectedEdge={selectedEdge}
+                    focusOrigin={focusOrigin}
+                    rawOps={rawOps}
+                    overlay={overlay}
+                    whatIf={whatIf}
+                    perfEval={perfEval}
+                    inspectorOpen={inspectorOpen}
+                    disabled={loading}
+                    onSelectNode={handleSelectNodeFromDiagram}
+                    onSelectEdge={handleSelectEdge}
+                    onJumpToNode={handleJumpToNode}
+                    onToggleExpand={handleToggleExpand}
+                    onCollapseContainer={handleCollapseContainer}
+                    onToggleInspectorOpen={handleToggleInspectorOpen}
+                    onOpenInspectorTab={handleOpenInspectorTab}
+                    onToggleInspectorTab={handleToggleInspectorTab}
+                    onFlipInspectorTab={handleFlipInspectorTab}
+                    onExpandAll={handleExpandOneLevel}
+                    onCollapseAll={handleCollapseAll}
+                  />
+                )}
+              </section>
 
             {inspectorOpen ? (
               <>
@@ -851,6 +1128,7 @@ export const App: React.FC = () => {
               </div>
             )}
           </>
+          )
         ) : (
           <ModelCatalog
             mode="launchpad"

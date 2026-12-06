@@ -294,7 +294,7 @@ export interface HubSearchHit {
 }
 
 export type ExecMode = 'prefill' | 'decode';
-export type OverlayMode = 'family' | 'params' | 'flops' | 'kv' | 'dtype';
+export type OverlayMode = 'family' | 'params' | 'flops' | 'kv' | 'dtype' | 'latency' | 'bound';
 
 export interface WhatIfState {
   execMode: ExecMode;

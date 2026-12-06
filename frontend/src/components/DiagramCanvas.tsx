@@ -21,6 +21,8 @@ import type {
   OverlayMode,
   WhatIfState,
 } from '../types/ir';
+import type { EvalResult } from '../types/perf';
+import { boundColor } from '../lib/perfApi';
 import type { InspectorTab } from './RightInspector';
 import {
   computeElkLayout,
@@ -49,6 +51,7 @@ interface DiagramCanvasProps {
   rawOps: boolean;
   overlay: OverlayMode;
   whatIf: WhatIfState;
+  perfEval?: EvalResult | null;
   inspectorOpen: boolean;
   disabled?: boolean;
   onSelectNode: (nodeId: string | null) => void;
@@ -131,6 +134,7 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
   rawOps,
   overlay,
   whatIf,
+  perfEval = null,
   inspectorOpen,
   disabled = false,
   onSelectNode,
@@ -637,11 +641,63 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
     return { inDeg, outDeg };
   }, [layout]);
 
+  const perfByNodeId = useMemo(() => {
+    const map = new Map<string, { timeMs: number; pctStep: number; boundBy: string }>();
+    if (!perfEval?.step) return map;
+    const totalStepS = Math.max(perfEval.step.t_step_s, 1e-12);
+    const parentOf = new Map<string, string | null>();
+    for (const n of ir.nodes) parentOf.set(n.id, n.parent_id ?? null);
+
+    const acc = new Map<string, { timeS: number; byBound: Record<string, number> }>();
+    const addTo = (nid: string, tS: number, bound: string) => {
+      let cur: string | null | undefined = nid;
+      while (cur) {
+        let entry = acc.get(cur);
+        if (!entry) {
+          entry = { timeS: 0, byBound: {} };
+          acc.set(cur, entry);
+        }
+        entry.timeS += tS;
+        entry.byBound[bound] = (entry.byBound[bound] || 0) + tS;
+        cur = parentOf.get(cur);
+      }
+    };
+
+    for (const sc of perfEval.stages) {
+      for (const oc of sc.op_costs) {
+        const tS = oc.t_total_s * sc.repeat_count;
+        if (tS <= 0) continue;
+        const primaryOrigin = oc.origin_node_ids[0];
+        if (primaryOrigin) {
+          addTo(primaryOrigin, tS, oc.bound_by);
+        }
+      }
+    }
+
+    for (const [nid, entry] of acc.entries()) {
+      let dom = 'zero';
+      let best = -1;
+      for (const [b, v] of Object.entries(entry.byBound)) {
+        if (v > best) {
+          best = v;
+          dom = b;
+        }
+      }
+      map.set(nid, {
+        timeMs: entry.timeS * 1e3,
+        pctStep: (entry.timeS / totalStepS) * 100,
+        boundBy: dom,
+      });
+    }
+    return map;
+  }, [ir.nodes, perfEval]);
+
   const overlayStats = useMemo(() => {
     if (!layout || overlay === 'family') return null;
     let maxParams = 0;
     let maxFlops = 0;
     let maxKv = 0;
+    let maxLatency = 0;
     const costs = new Map<string, ReturnType<typeof evalNodeCost>>();
     for (const item of layout.nodes) {
       if (item.isExpandedContainer || item.node.kind === 'io' || item.node.kind === 'param')
@@ -651,17 +707,20 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
       if (c.totalParams > maxParams) maxParams = c.totalParams;
       if (c.flops > maxFlops) maxFlops = c.flops;
       if (c.kvBytes + c.stateBytes > maxKv) maxKv = c.kvBytes + c.stateBytes;
+      const pInfo = perfByNodeId.get(item.id);
+      if (pInfo && pInfo.timeMs > maxLatency) maxLatency = pInfo.timeMs;
     }
     return {
       costs,
       maxParams: Math.max(1, maxParams),
       maxFlops: Math.max(1, maxFlops),
       maxKv: Math.max(1, maxKv),
+      maxLatency: Math.max(1e-6, maxLatency),
       rawMaxParams: maxParams,
       rawMaxFlops: maxFlops,
       rawMaxKv: maxKv,
     };
-  }, [layout, overlay, whatIf]);
+  }, [layout, overlay, whatIf, perfByNodeId]);
 
   const selectedNode = useMemo(() => {
     if (!selectedNodeId) return null;
@@ -715,6 +774,19 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
         if (dt?.includes('16')) return { fill: '#ecfeff', stroke: '#0e7490', strokeWidth: 1.6 };
         if (dt?.includes('32')) return { fill: '#eff6ff', stroke: '#2563eb', strokeWidth: 1.6 };
       }
+      if (overlay === 'latency') {
+        const pInfo = perfByNodeId.get(item.id);
+        if (pInfo && pInfo.timeMs > 0) {
+          return { ...heatColor(pInfo.timeMs / overlayStats.maxLatency, false), strokeWidth: 1.6 };
+        }
+      }
+      if (overlay === 'bound') {
+        const pInfo = perfByNodeId.get(item.id);
+        if (pInfo && pInfo.boundBy !== 'zero') {
+          const bc = boundColor(pInfo.boundBy);
+          return { fill: bc.bg, stroke: bc.hex, strokeWidth: 1.8 };
+        }
+      }
     }
     return { ...familyColors(item.node.family), strokeWidth: 1.4 };
   };
@@ -729,6 +801,14 @@ export const DiagramCanvas: React.FC<DiagramCanvasProps> = ({
       return null;
     }
     if (overlay === 'dtype') return getDominantDtype(item.node);
+    if (overlay === 'latency') {
+      const pInfo = perfByNodeId.get(item.id);
+      return pInfo && pInfo.timeMs > 0 ? `${pInfo.timeMs.toFixed(2)}ms` : null;
+    }
+    if (overlay === 'bound') {
+      const pInfo = perfByNodeId.get(item.id);
+      return pInfo && pInfo.boundBy !== 'zero' ? pInfo.boundBy.toUpperCase() : null;
+    }
     const c = overlayStats?.costs.get(item.id);
     if (!c) return null;
     if (overlay === 'params' && c.totalParams > 0) return formatCount(c.totalParams);
