@@ -2,8 +2,15 @@
 
 from __future__ import annotations
 
+import threading
 from collections import defaultdict
 
+from ..progress import (
+    ProgressCallback,
+    TraceCancelledError,
+    check_cancelled,
+    emit_progress,
+)
 from ..resolver import ResolvedModel, resolve_model
 from ..schema import ModelIR, TraceMode
 from .inputs import build_meta_inputs
@@ -70,7 +77,10 @@ def trace_resolved_model(
     batch_size: int = 1,
     seq_len: int = 16,
     decoder_seq_len: int = 8,
+    on_progress: ProgressCallback | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> ModelIR:
+    check_cancelled(cancel_event)
     source_mapper = SourceMapper(type(resolved.model))
     b1, s1, sdec1 = _PROBE1
     b2, s2, sdec2 = _PROBE2
@@ -89,9 +99,31 @@ def trace_resolved_model(
     trace_b, trace_s, trace_sdec = b1, s1, sdec1
 
     try:
-        raw_trace = run_meta_trace(resolved.model, inputs1, source_mapper)
+        emit_progress(
+            on_progress,
+            "trace",
+            "Capturing layers & source links",
+            current=1,
+            total=3,
+            detail=f"pass 1/3 · B={b1} S={s1}",
+        )
+        raw_trace = run_meta_trace(
+            resolved.model,
+            inputs1,
+            source_mapper,
+            cancel_event=cancel_event,
+        )
+        check_cancelled(cancel_event)
         # Run lightweight second prime-sized probe to solve exact symbolic axes with zero collisions
         try:
+            emit_progress(
+                on_progress,
+                "trace",
+                "Solving symbolic sequence shapes",
+                current=2,
+                total=3,
+                detail=f"pass 2/3 · B={b2} S={s2}",
+            )
             inputs2 = build_meta_inputs(
                 resolved.model,
                 resolved.config,
@@ -101,13 +133,24 @@ def trace_resolved_model(
                 decoder_seq_len=sdec2,
             )
             probe2_mapper = SourceMapper(type(resolved.model))
-            raw_trace2 = run_meta_trace(resolved.model, inputs2, probe2_mapper, capture_sources=False)
+            raw_trace2 = run_meta_trace(
+                resolved.model,
+                inputs2,
+                probe2_mapper,
+                capture_sources=False,
+                cancel_event=cancel_event,
+            )
             probe2_shapes = _align_dual_probe_shapes(raw_trace, raw_trace2)
+        except TraceCancelledError:
+            raise
         except Exception:
             probe2_shapes = None
+    except TraceCancelledError:
+        raise
     except Exception as exc:
         # Retry once at user's requested (batch_size, seq_len) before falling back to static
         try:
+            check_cancelled(cancel_event)
             inputs_fallback = build_meta_inputs(
                 resolved.model,
                 resolved.config,
@@ -116,8 +159,15 @@ def trace_resolved_model(
                 seq_len=seq_len,
                 decoder_seq_len=decoder_seq_len,
             )
-            raw_trace = run_meta_trace(resolved.model, inputs_fallback, source_mapper)
+            raw_trace = run_meta_trace(
+                resolved.model,
+                inputs_fallback,
+                source_mapper,
+                cancel_event=cancel_event,
+            )
             trace_b, trace_s, trace_sdec = batch_size, seq_len, decoder_seq_len
+        except TraceCancelledError:
+            raise
         except Exception:
             trace_mode = "static_fallback"
             raw_trace = build_static_module_trace(
@@ -126,6 +176,7 @@ def trace_resolved_model(
                 error_reason=f"{type(exc).__name__}: {exc}",
             )
 
+    check_cancelled(cancel_event)
     ref_trace: RawTrace | None = None
     if trace_mode == "meta_dynamic":
         if (batch_size, seq_len) == (trace_b, trace_s) and (
@@ -134,6 +185,14 @@ def trace_resolved_model(
             ref_trace = raw_trace
         else:
             try:
+                emit_progress(
+                    on_progress,
+                    "trace",
+                    "Cross-checking target tensor shapes",
+                    current=3,
+                    total=3,
+                    detail=f"pass 3/3 · B={batch_size} S={seq_len}",
+                )
                 inputs_ref = build_meta_inputs(
                     resolved.model,
                     resolved.config,
@@ -147,10 +206,20 @@ def trace_resolved_model(
                     inputs_ref,
                     SourceMapper(type(resolved.model)),
                     capture_sources=False,
+                    cancel_event=cancel_event,
                 )
+            except TraceCancelledError:
+                raise
             except Exception:
                 ref_trace = None
 
+    check_cancelled(cancel_event)
+    emit_progress(
+        on_progress,
+        "lift",
+        "Grouping repeated layers & computing FLOPs / KV",
+        detail=f"{len(raw_trace.modules):,} modules · {len(raw_trace.ops):,} ops",
+    )
     ir = lift_trace_to_ir(
         trace=raw_trace,
         model=resolved.model,
@@ -175,6 +244,13 @@ def trace_resolved_model(
             sdec2 if (probe2_shapes is not None and resolved.task_archetype == "encoder_decoder") else None
         ),
     )
+    check_cancelled(cancel_event)
+    emit_progress(
+        on_progress,
+        "validate",
+        "Checking parameter counts, dtypes & connections",
+        detail=f"{len(ir.nodes):,} nodes · {len(ir.edges):,} edges · 6 checks",
+    )
     ir.validation = validate_ir(
         ir,
         resolved.model,
@@ -191,10 +267,20 @@ def trace_model(
     batch_size: int = 1,
     seq_len: int = 16,
     fetch_safetensors_meta: bool = True,
+    on_progress: ProgressCallback | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> ModelIR:
     resolved = resolve_model(
         target,
         revision=revision,
         fetch_safetensors_meta=fetch_safetensors_meta,
+        on_progress=on_progress,
+        cancel_event=cancel_event,
     )
-    return trace_resolved_model(resolved, batch_size=batch_size, seq_len=seq_len)
+    return trace_resolved_model(
+        resolved,
+        batch_size=batch_size,
+        seq_len=seq_len,
+        on_progress=on_progress,
+        cancel_event=cancel_event,
+    )

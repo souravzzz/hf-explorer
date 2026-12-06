@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Code2, Layers, Loader2, PanelRightOpen } from 'lucide-react';
+import { Code2, Layers, PanelRightOpen } from 'lucide-react';
 import type {
   ExecMode,
   GraphEdge,
@@ -16,9 +16,22 @@ import { ModelPicker } from './components/ModelPicker';
 import { ModelCatalog } from './components/ModelCatalog';
 import { DiagramCanvas } from './components/DiagramCanvas';
 import { RightInspector, type InspectorTab } from './components/RightInspector';
+import {
+  TraceProgressModal,
+  type TraceProgressState,
+} from './components/TraceProgressModal';
 import { getAncestorIds, mapCodeLineToNode, mapNodeToCode } from './lib/sourceSync';
+import { streamTraceProgress, TraceStreamError } from './lib/traceStream';
 
 const RECENT_STORAGE_KEY = 'hf-explorer:recent-models:v1';
+
+const PHASE_ERROR_LABELS: Record<string, string> = {
+  resolve: 'loading model config',
+  safetensors: 'inspecting checkpoint precision',
+  trace: 'tracing forward pass',
+  lift: 'building diagram & metrics',
+  validate: 'verifying parameter & shape accuracy',
+};
 
 function readLocalRecent(): RecentModelSummary[] {
   if (typeof window === 'undefined') return [];
@@ -110,10 +123,12 @@ export const App: React.FC = () => {
   const [ir, setIr] = useState<ModelIR | null>(null);
   const [activeRevision, setActiveRevision] = useState<string>(initialUrl.revision);
   const [loading, setLoading] = useState(false);
-  const [loadingTarget, setLoadingTarget] = useState<string | null>(null);
+  const [showProgressModal, setShowProgressModal] = useState(false);
+  const [traceProgress, setTraceProgress] = useState<TraceProgressState | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [pickerOpen, setPickerOpen] = useState(false);
   const abortRef = useRef<AbortController | null>(null);
+  const modalDelayRef = useRef<number | null>(null);
 
   // Diagram state (permanently Top-Down execution order)
   const [expandedIds, setExpandedIds] = useState<Set<string>>(new Set());
@@ -190,34 +205,99 @@ export const App: React.FC = () => {
     []
   );
 
+  const clearModalDelay = useCallback(() => {
+    if (modalDelayRef.current !== null) {
+      window.clearTimeout(modalDelayRef.current);
+      modalDelayRef.current = null;
+    }
+  }, []);
+
   const cancelLoading = useCallback(() => {
+    clearModalDelay();
     if (abortRef.current) {
       abortRef.current.abort();
       abortRef.current = null;
     }
     setLoading(false);
-    setLoadingTarget(null);
-  }, []);
+    setShowProgressModal(false);
+    setTraceProgress(null);
+  }, [clearModalDelay]);
 
   const loadModel = useCallback(
     async (target: string, fetchSafetensors = true, revision = 'main') => {
+      clearModalDelay();
       if (abortRef.current) {
         abortRef.current.abort();
       }
       const controller = new AbortController();
       abortRef.current = controller;
       const rev = (revision || 'main').trim() || 'main';
+      const displayTarget = rev !== 'main' ? `${target}@${rev}` : target;
+
       setLoading(true);
-      setLoadingTarget(rev !== 'main' ? `${target}@${rev}` : target);
+      setShowProgressModal(false);
+      setTraceProgress({
+        target: displayTarget,
+        includeSafetensors: fetchSafetensors,
+        activePhase: 'resolve',
+        seenPhases: ['resolve'],
+        lastEvent: {
+          phase: 'resolve',
+          message: 'Connecting to local backend…',
+        },
+        startedAt: Date.now(),
+      });
+      // Delay overlay reveal slightly so <140ms disk-cache hits never flicker a modal
+      modalDelayRef.current = window.setTimeout(() => {
+        if (!controller.signal.aborted) {
+          setShowProgressModal(true);
+        }
+      }, 140);
       setError(null);
+
       try {
+        const ready = await streamTraceProgress({
+          target,
+          revision: rev,
+          batchSize: 1,
+          seqLen: 16,
+          fetchSafetensorsMeta: fetchSafetensors,
+          signal: controller.signal,
+          onProgress: (ev) => {
+            if (controller.signal.aborted) return;
+            setTraceProgress((prev) => {
+              if (!prev) return prev;
+              const seen = prev.seenPhases.includes(ev.phase)
+                ? prev.seenPhases
+                : [...prev.seenPhases, ev.phase];
+              return {
+                ...prev,
+                activePhase: ev.phase,
+                seenPhases: seen,
+                lastEvent: ev,
+              };
+            });
+          },
+        });
+        if (controller.signal.aborted) return;
+
+        setTraceProgress((prev) =>
+          prev
+            ? {
+                ...prev,
+                activePhase: 'ready',
+                lastEvent: { phase: 'ready', message: 'Loading verified ModelIR…' },
+              }
+            : prev
+        );
+
         const res = await fetch('/api/models/trace', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           signal: controller.signal,
           body: JSON.stringify({
-            target,
-            revision: rev,
+            target: ready.target,
+            revision: ready.revision,
             batch_size: 1,
             seq_len: 16,
             fetch_safetensors_meta: fetchSafetensors,
@@ -230,7 +310,7 @@ export const App: React.FC = () => {
         const data: ModelIR = await res.json();
         if (controller.signal.aborted) return;
         setIr(data);
-        setActiveRevision(rev);
+        setActiveRevision(ready.revision);
         setExpandedIds(new Set());
         setSelectedNodeId(null);
         setSelectedEdge(null);
@@ -245,7 +325,7 @@ export const App: React.FC = () => {
 
         const nextLocal = saveLocalRecent({
           target: data.model.id,
-          revision: rev,
+          revision: ready.revision,
           display_name: data.model.display_name,
           source_kind: data.model.source_kind,
           total_params: data.model.total_params,
@@ -260,16 +340,23 @@ export const App: React.FC = () => {
         if (e instanceof DOMException && e.name === 'AbortError') {
           return;
         }
-        setError(e instanceof Error ? e.message : String(e));
+        if (e instanceof TraceStreamError && e.phase) {
+          const stage = PHASE_ERROR_LABELS[e.phase] || e.phase;
+          setError(`Failed while ${stage} (${e.phase}): ${e.message}`);
+        } else {
+          setError(e instanceof Error ? e.message : String(e));
+        }
       } finally {
+        clearModalDelay();
         if (abortRef.current === controller) {
           abortRef.current = null;
           setLoading(false);
-          setLoadingTarget(null);
+          setShowProgressModal(false);
+          setTraceProgress(null);
         }
       }
     },
-    [refreshCatalogMeta]
+    [clearModalDelay, refreshCatalogMeta]
   );
 
   // Sync active model + What-If parameters to URL search params
@@ -725,35 +812,9 @@ export const App: React.FC = () => {
           />
         )}
 
-        {/* Cancellable Loading Spinner Modal (disables canvas/interactions while tracing & verifying) */}
-        {loading && (
-          <div
-            data-testid="loading-overlay"
-            role="status"
-            aria-live="polite"
-            className="fixed inset-0 z-50 bg-black/25 backdrop-blur-[2px] flex items-center justify-center p-4"
-          >
-            <div className="bg-[var(--bg-surface)] border border-[var(--border-strong)] rounded-xl shadow-xl px-6 py-5 max-w-sm w-full flex flex-col items-center text-center gap-3">
-              <Loader2 className="w-7 h-7 text-[var(--ink-primary)] animate-spin" />
-              <div>
-                <div className="font-display font-semibold text-sm text-[var(--ink-primary)]">
-                  Tracing {loadingTarget || 'model'}…
-                </div>
-                <p className="text-[11.5px] text-[var(--ink-muted)] mt-1">
-                  Resolving config, probing safetensors headers, running meta trace, and verifying
-                  IR invariants.
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={cancelLoading}
-                data-testid="cancel-trace-btn"
-                className="mt-1 px-3 py-1 rounded-md border border-[var(--border-strong)] bg-[var(--bg-chrome)] hover:bg-[var(--bg-hover)] text-xs font-medium text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] transition-colors"
-              >
-                Cancel
-              </button>
-            </div>
-          </div>
+        {/* Live SSE Progress Modal (delayed 140ms so cached <30ms loads never flicker) */}
+        {loading && showProgressModal && traceProgress && (
+          <TraceProgressModal state={traceProgress} onCancel={cancelLoading} />
         )}
       </main>
 

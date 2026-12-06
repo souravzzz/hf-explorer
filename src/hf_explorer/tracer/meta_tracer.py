@@ -9,12 +9,14 @@ data-dependent MoE routing ops (`.nonzero()`, `torch.where()`, `.item()`).
 from __future__ import annotations
 
 import inspect
+import threading
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
 import torch
 from torch.overrides import TorchFunctionMode
 
+from ..progress import TraceCancelledError
 from ..schema import SourceRef, TensorSpec
 from .source_mapper import SourceMapper
 
@@ -265,6 +267,7 @@ class _MetaTraceMode(TorchFunctionMode):
         initial_keepalive: list[torch.Tensor] | None = None,
         max_ops: int = 120000,
         capture_sources: bool = True,
+        cancel_event: threading.Event | None = None,
     ) -> None:
         super().__init__()
         self.trace = trace
@@ -273,6 +276,7 @@ class _MetaTraceMode(TorchFunctionMode):
         self.tensor_origin = tensor_origin
         self.max_ops = max_ops
         self.capture_sources = capture_sources
+        self.cancel_event = cancel_event
         self._counter = 0
         self._tensor_id_map: dict[int, str] = {}
         self._keepalive: list[torch.Tensor] = list(initial_keepalive) if initial_keepalive else []
@@ -466,6 +470,12 @@ class _MetaTraceMode(TorchFunctionMode):
 
         if self._counter >= self.max_ops:
             return out
+        if (
+            self.cancel_event is not None
+            and (self._counter & 0xFF) == 0
+            and self.cancel_event.is_set()
+        ):
+            raise TraceCancelledError("Meta trace cancelled by client")
 
         out_tensors = _extract_tensors(out)
         is_setitem = raw_name == "__setitem__" and len(args) >= 3 and isinstance(args[0], torch.Tensor)
@@ -638,6 +648,7 @@ def run_meta_trace(
     inputs: dict[str, Any],
     source_mapper: SourceMapper,
     capture_sources: bool = True,
+    cancel_event: threading.Event | None = None,
 ) -> RawTrace:
     """Execute `model(**inputs)` on meta device under hooks + TorchFunctionMode."""
     trace = RawTrace()
@@ -668,6 +679,7 @@ def run_meta_trace(
         tensor_origin,
         initial_keepalive=initial_keepalive,
         capture_sources=capture_sources,
+        cancel_event=cancel_event,
     )
     call_counts: dict[str, int] = {}
     order_seq = [0]

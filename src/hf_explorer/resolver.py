@@ -8,6 +8,7 @@ JSON header metadata.
 from __future__ import annotations
 
 import re
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, NotRequired, Protocol, TypedDict, runtime_checkable
@@ -22,6 +23,7 @@ from transformers import (
     AutoModelForSeq2SeqLM,
 )
 
+from .progress import ProgressCallback, check_cancelled, emit_progress
 from .safetensors_meta import (
     CheckpointMetadata,
     load_hub_checkpoint_metadata,
@@ -1137,13 +1139,22 @@ def resolve_model(
     target: str,
     revision: str = "main",
     fetch_safetensors_meta: bool = True,
+    on_progress: ProgressCallback | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> ResolvedModel:
     """Resolve a preset id, local directory path, or Hugging Face Hub repo_id into a meta-device model."""
+    check_cancelled(cancel_event)
     target, revision = normalize_model_target(target, revision)
 
     # 1. Built-in offline preset
     if target in PRESETS:
         spec = PRESETS[target]
+        emit_progress(
+            on_progress,
+            "resolve",
+            f"Building zero-memory skeleton for {spec['display_name']}",
+            detail=f"{spec['config_class']} → {spec['model_class']}",
+        )
         cfg_cls = getattr(transformers, spec["config_class"])
         model_cls = getattr(transformers, spec["model_class"])
         # Filter kwargs to keys accepted or settable by config_cls
@@ -1152,6 +1163,7 @@ def resolve_model(
             cfg._attn_implementation = "eager"
         except Exception:
             pass
+        check_cancelled(cancel_event)
         with torch.device("meta"):
             model = model_cls(cfg)
         _apply_config_dtype(model, cfg)
@@ -1175,14 +1187,33 @@ def resolve_model(
     local_path = Path(target).expanduser()
     if local_path.exists():
         local_dir = local_path.parent if local_path.is_file() else local_path
+        emit_progress(
+            on_progress,
+            "resolve",
+            f"Reading local config.json from {local_dir.name}",
+            detail=str(local_dir),
+        )
         cfg = AutoConfig.from_pretrained(str(local_dir), trust_remote_code=True)
+        check_cancelled(cancel_event)
+        emit_progress(
+            on_progress,
+            "resolve",
+            f"Building zero-memory skeleton for {local_dir.name}",
+            detail=type(cfg).__name__,
+        )
         model = _instantiate_meta_model_from_config(cfg)
         quant_cfg = _extract_quantization_config(cfg)
         ckpt_meta = (
-            load_local_checkpoint_metadata(local_dir, quantization=quant_cfg)
+            load_local_checkpoint_metadata(
+                local_dir,
+                quantization=quant_cfg,
+                on_progress=on_progress,
+                cancel_event=cancel_event,
+            )
             if fetch_safetensors_meta
             else CheckpointMetadata()
         )
+        check_cancelled(cancel_event)
         _apply_config_dtype(model, cfg, ckpt_meta=ckpt_meta)
         model.eval()
         return ResolvedModel(
@@ -1197,14 +1228,36 @@ def resolve_model(
         )
 
     # 3. Hugging Face Hub repo_id (config.json + auto trust_remote_code + safetensors headers only!)
+    emit_progress(
+        on_progress,
+        "resolve",
+        "Downloading config.json from Hugging Face Hub",
+        detail=f"rev: {revision}",
+    )
     cfg = AutoConfig.from_pretrained(target, revision=revision, trust_remote_code=True)
+    check_cancelled(cancel_event)
+    archs = getattr(cfg, "architectures", None) or []
+    arch_hint = f"{type(cfg).__name__} → {archs[0]}" if archs else type(cfg).__name__
+    emit_progress(
+        on_progress,
+        "resolve",
+        f"Building zero-memory skeleton for {target.split('/')[-1]}",
+        detail=arch_hint,
+    )
     model = _instantiate_meta_model_from_config(cfg)
     quant_cfg = _extract_quantization_config(cfg)
     ckpt_meta = (
-        load_hub_checkpoint_metadata(target, revision=revision, quantization=quant_cfg)
+        load_hub_checkpoint_metadata(
+            target,
+            revision=revision,
+            quantization=quant_cfg,
+            on_progress=on_progress,
+            cancel_event=cancel_event,
+        )
         if fetch_safetensors_meta
         else CheckpointMetadata()
     )
+    check_cancelled(cancel_event)
     _apply_config_dtype(model, cfg, ckpt_meta=ckpt_meta)
     model.eval()
     return ResolvedModel(

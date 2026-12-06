@@ -19,7 +19,9 @@ import json
 import math
 import re
 import struct
-from concurrent.futures import ThreadPoolExecutor
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -28,6 +30,12 @@ import httpx
 from huggingface_hub import hf_hub_url
 from huggingface_hub.utils import build_hf_headers
 
+from .progress import (
+    ProgressCallback,
+    TraceCancelledError,
+    check_cancelled,
+    emit_progress,
+)
 from .schema import CheckpointSummary, DtypeSource, QuantAuxRole, QuantAuxTensor
 
 CACHE_DIR = Path.home() / ".cache" / "hf-explorer" / "safetensors-meta"
@@ -1012,34 +1020,79 @@ def _build_summary(
 def load_local_checkpoint_metadata(
     local_dir: Path,
     quantization: dict[str, Any] | None = None,
+    on_progress: ProgressCallback | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> CheckpointMetadata:
     meta = CheckpointMetadata()
     index_file = local_dir / "model.safetensors.index.json"
     single_file = local_dir / "model.safetensors"
     total_size_hint = 0
 
+    check_cancelled(cancel_event)
     if index_file.exists():
         try:
             idx = json.loads(index_file.read_text(encoding="utf-8"))
             meta.weight_map = dict(idx.get("weight_map", {}))
             total_size_hint = int(idx.get("metadata", {}).get("total_size", 0) or 0)
-            for shard in sorted(set(meta.weight_map.values())):
+            shards = sorted(set(meta.weight_map.values()))
+            total_shards = len(shards)
+            emit_progress(
+                on_progress,
+                "safetensors",
+                "Reading local shard headers",
+                current=0,
+                total=total_shards,
+                detail="model.safetensors.index.json",
+            )
+            last_emit = time.monotonic()
+            for idx_i, shard in enumerate(shards, start=1):
+                check_cancelled(cancel_event)
                 sp = local_dir / shard
                 if sp.exists():
                     meta.tensors.update(read_local_safetensors_header(sp))
                     meta.probed_shards.add(shard)
+                now = time.monotonic()
+                if idx_i == total_shards or now - last_emit >= 0.08:
+                    emit_progress(
+                        on_progress,
+                        "safetensors",
+                        "Reading local shard headers",
+                        current=idx_i,
+                        total=total_shards,
+                        detail=f"{len(meta.tensors):,} tensors",
+                    )
+                    last_emit = now
+        except TraceCancelledError:
+            raise
         except Exception:
             pass
     elif single_file.exists():
+        emit_progress(
+            on_progress,
+            "safetensors",
+            "Reading local model.safetensors header",
+            current=0,
+            total=1,
+        )
         try:
             meta.tensors = read_local_safetensors_header(single_file)
             meta.weight_map = {k: single_file.name for k in meta.tensors}
             if meta.tensors:
                 meta.probed_shards.add(single_file.name)
+            emit_progress(
+                on_progress,
+                "safetensors",
+                "Read local model.safetensors header",
+                current=1,
+                total=1,
+            )
         except Exception:
             pass
     else:
-        for sp in sorted(local_dir.glob("*.safetensors")):
+        st_files = sorted(local_dir.glob("*.safetensors"))
+        total_shards = len(st_files)
+        for idx_i, sp in enumerate(st_files, start=1):
+            check_cancelled(cancel_event)
             try:
                 parsed = read_local_safetensors_header(sp)
                 meta.tensors.update(parsed)
@@ -1049,6 +1102,14 @@ def load_local_checkpoint_metadata(
                     meta.weight_map[k] = sp.name
             except Exception:
                 pass
+            if idx_i == total_shards:
+                emit_progress(
+                    on_progress,
+                    "safetensors",
+                    f"Read {total_shards} local safetensors header(s)",
+                    current=idx_i,
+                    total=total_shards,
+                )
 
     meta.summary = _build_summary(
         meta.tensors, meta.weight_map, total_size_hint, str(local_dir), quantization
@@ -1062,8 +1123,11 @@ def load_hub_checkpoint_metadata(
     quantization: dict[str, Any] | None = None,
     max_shards_to_probe: int | None = None,
     use_cache: bool = True,
+    on_progress: ProgressCallback | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> CheckpointMetadata:
     """Fetch safetensors index + JSON headers from HF Hub via HTTP Range requests."""
+    check_cancelled(cancel_event)
     cache_key = f"{repo_id.replace('/', '__')}__{revision}.json"
     cache_path = CACHE_DIR / cache_key
     if use_cache and cache_path.exists():
@@ -1078,6 +1142,15 @@ def load_hub_checkpoint_metadata(
             # If caller wants full coverage and cache only had a partial subset, re-probe missing shards
             unique_shards = set(meta.weight_map.values())
             if max_shards_to_probe is not None or not unique_shards or unique_shards.issubset(meta.probed_shards):
+                n_shards = max(1, len(meta.probed_shards))
+                emit_progress(
+                    on_progress,
+                    "safetensors",
+                    "Loaded from local header cache",
+                    current=n_shards,
+                    total=n_shards,
+                    detail=f"header cache hit · {len(meta.tensors):,} tensors",
+                )
                 return meta
         except Exception:
             pass
@@ -1086,8 +1159,16 @@ def load_hub_checkpoint_metadata(
     headers = build_hf_headers()
     total_size_hint = 0
 
+    emit_progress(
+        on_progress,
+        "safetensors",
+        "Reading checkpoint shard index",
+        detail="model.safetensors.index.json",
+    )
+
     try:
         with httpx.Client(follow_redirects=True, timeout=12.0) as client:
+            check_cancelled(cancel_event)
             idx_url = hf_hub_url(repo_id=repo_id, filename="model.safetensors.index.json", revision=revision)
             r_idx = client.get(idx_url, headers=headers)
             if r_idx.status_code == 200:
@@ -1105,22 +1186,74 @@ def load_hub_checkpoint_metadata(
                     if unique_shards and unique_shards[-1] not in shards_to_probe:
                         shards_to_probe.append(unique_shards[-1])
 
-                if len(shards_to_probe) <= 2:
-                    for shard in shards_to_probe:
+                total_shards = len(shards_to_probe)
+                emit_progress(
+                    on_progress,
+                    "safetensors",
+                    "Reading shard headers",
+                    current=0,
+                    total=total_shards,
+                    detail="HTTP Range · 0 tensors",
+                )
+
+                if total_shards <= 2:
+                    for done_i, shard in enumerate(shards_to_probe, start=1):
+                        check_cancelled(cancel_event)
                         parsed = read_remote_safetensors_header(repo_id, shard, revision=revision, client=client)
                         if parsed:
                             meta.tensors.update(parsed)
                             meta.probed_shards.add(shard)
+                        emit_progress(
+                            on_progress,
+                            "safetensors",
+                            "Reading shard headers",
+                            current=done_i,
+                            total=total_shards,
+                            detail=f"HTTP Range · {len(meta.tensors):,} tensors",
+                        )
                 else:
                     def _fetch_shard(sh: str) -> tuple[str, dict[str, TensorMeta]]:
+                        if cancel_event is not None and cancel_event.is_set():
+                            return sh, {}
                         return sh, read_remote_safetensors_header(repo_id, sh, revision=revision)
 
-                    with ThreadPoolExecutor(max_workers=min(8, len(shards_to_probe))) as pool:
-                        for sh, parsed in pool.map(_fetch_shard, shards_to_probe):
-                            if parsed:
-                                meta.tensors.update(parsed)
-                                meta.probed_shards.add(sh)
+                    done_i = 0
+                    last_emit = time.monotonic()
+                    with ThreadPoolExecutor(max_workers=min(8, total_shards)) as pool:
+                        futures = [pool.submit(_fetch_shard, sh) for sh in shards_to_probe]
+                        try:
+                            for fut in as_completed(futures):
+                                check_cancelled(cancel_event)
+                                sh, parsed = fut.result()
+                                done_i += 1
+                                if parsed:
+                                    meta.tensors.update(parsed)
+                                    meta.probed_shards.add(sh)
+                                now = time.monotonic()
+                                if done_i == total_shards or done_i == 1 or now - last_emit >= 0.1:
+                                    emit_progress(
+                                        on_progress,
+                                        "safetensors",
+                                        "Reading shard headers",
+                                        current=done_i,
+                                        total=total_shards,
+                                        detail=f"HTTP Range · {len(meta.tensors):,} tensors",
+                                    )
+                                    last_emit = now
+                        except TraceCancelledError:
+                            for fut in futures:
+                                fut.cancel()
+                            raise
             else:
+                check_cancelled(cancel_event)
+                emit_progress(
+                    on_progress,
+                    "safetensors",
+                    "Reading checkpoint weight header",
+                    current=0,
+                    total=1,
+                    detail="HTTP Range · model.safetensors",
+                )
                 parsed = read_remote_safetensors_header(
                     repo_id, "model.safetensors", revision=revision, client=client
                 )
@@ -1128,6 +1261,16 @@ def load_hub_checkpoint_metadata(
                     meta.tensors = parsed
                     meta.weight_map = {k: "model.safetensors" for k in parsed}
                     meta.probed_shards.add("model.safetensors")
+                emit_progress(
+                    on_progress,
+                    "safetensors",
+                    "Read checkpoint weight header",
+                    current=1,
+                    total=1,
+                    detail=f"HTTP Range · {len(meta.tensors):,} tensors",
+                )
+    except TraceCancelledError:
+        raise
     except Exception:
         pass
 

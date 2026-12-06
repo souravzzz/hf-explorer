@@ -2,20 +2,24 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
+import threading
 import time
 from collections import OrderedDict
+from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
 
 import transformers
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, HTMLResponse
+from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from .progress import ProgressEvent, TraceCancelledError
 from .resolver import list_presets, normalize_model_target
 from .schema import ModelIR, PresetSummary
 from .tracer import trace_model
@@ -220,6 +224,10 @@ class _IRCache:
                 pass
 
 
+def _format_sse(event: str, payload: dict[str, Any]) -> str:
+    return f"event: {event}\ndata: {json.dumps(payload, separators=(',', ':'))}\n\n"
+
+
 def _format_trace_http_error(target: str, exc: Exception) -> HTTPException:
     """Convert raw HF Hub / resolver exceptions into actionable HTTP responses."""
     cls_name = type(exc).__name__
@@ -291,6 +299,120 @@ def create_app(initial_model: str | None = None, cache_dir: Path | None = IR_CAC
             raise _format_trace_http_error(norm_target, exc)
         cache.put(key, ir)
         return ir
+
+    @app.post("/api/models/trace/stream")
+    async def post_trace_model_stream(req: TraceRequest, request: Request) -> StreamingResponse:
+        norm_target, norm_rev = normalize_model_target(req.target, req.revision)
+        key = (norm_target, norm_rev, req.batch_size, req.seq_len, req.fetch_safetensors_meta)
+
+        async def event_generator() -> AsyncIterator[str]:
+            cached = cache.get(key)
+            if cached is not None:
+                yield _format_sse(
+                    "progress",
+                    {
+                        "phase": "cache",
+                        "message": f"Loaded {cached.model.display_name} from cache",
+                    },
+                )
+                yield _format_sse(
+                    "ready",
+                    {
+                        "target": norm_target,
+                        "revision": norm_rev,
+                        "cached": True,
+                    },
+                )
+                return
+
+            loop = asyncio.get_running_loop()
+            queue: asyncio.Queue[tuple[str, dict[str, Any]] | None] = asyncio.Queue()
+            cancel_event = threading.Event()
+            last_phase = "resolve"
+
+            def _push(ev_name: str, payload: dict[str, Any]) -> None:
+                loop.call_soon_threadsafe(queue.put_nowait, (ev_name, payload))
+
+            def _finish() -> None:
+                loop.call_soon_threadsafe(queue.put_nowait, None)
+
+            def _on_progress(ev: ProgressEvent) -> None:
+                nonlocal last_phase
+                last_phase = ev.phase
+                _push("progress", ev.to_dict())
+
+            def _worker() -> None:
+                try:
+                    ir = trace_model(
+                        norm_target,
+                        revision=norm_rev,
+                        batch_size=req.batch_size,
+                        seq_len=req.seq_len,
+                        fetch_safetensors_meta=req.fetch_safetensors_meta,
+                        on_progress=_on_progress,
+                        cancel_event=cancel_event,
+                    )
+                    if cancel_event.is_set():
+                        return
+                    cache.put(key, ir)
+                    _push(
+                        "ready",
+                        {
+                            "target": norm_target,
+                            "revision": norm_rev,
+                            "cached": False,
+                        },
+                    )
+                except TraceCancelledError:
+                    return
+                except Exception as exc:
+                    http_exc = _format_trace_http_error(norm_target, exc)
+                    _push(
+                        "error",
+                        {
+                            "status": http_exc.status_code,
+                            "detail": http_exc.detail,
+                            "phase": last_phase,
+                        },
+                    )
+                finally:
+                    _finish()
+
+            worker = threading.Thread(
+                target=_worker,
+                name=f"hf-trace-{norm_target[:24]}",
+                daemon=True,
+            )
+            worker.start()
+
+            try:
+                while True:
+                    if await request.is_disconnected():
+                        cancel_event.set()
+                        return
+                    try:
+                        item = await asyncio.wait_for(queue.get(), timeout=0.2)
+                    except TimeoutError:
+                        continue
+                    if item is None:
+                        return
+                    ev_name, payload = item
+                    yield _format_sse(ev_name, payload)
+            except (asyncio.CancelledError, GeneratorExit):
+                cancel_event.set()
+                raise
+            finally:
+                cancel_event.set()
+
+        return StreamingResponse(
+            event_generator(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
 
     @app.get("/api/hub/search", response_model=list[HubSearchHit])
     def search_hub(
