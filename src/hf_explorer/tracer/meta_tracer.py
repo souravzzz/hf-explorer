@@ -263,7 +263,7 @@ class _MetaTraceMode(TorchFunctionMode):
         module_stack: list[TracedModuleEvent],
         tensor_origin: dict[int, ParamOrigin],
         initial_keepalive: list[torch.Tensor] | None = None,
-        max_ops: int = 35000,
+        max_ops: int = 120000,
         capture_sources: bool = True,
     ) -> None:
         super().__init__()

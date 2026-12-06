@@ -12,14 +12,14 @@ Interactive browser-based architectural X-Ray explorer for Hugging Face `transfo
 ## Quickstart
 
 ```bash
-# Launch the local web app (defaults to Qwen4 35B-A3B preset)
+# Launch the local web app (opens directly on the zero-wait Architecture Catalog Launchpad)
 uv run hf-explorer serve
 
 # Or pre-load any preset, local config dir, or Hugging Face Hub repo_id
 uv run hf-explorer serve deepseek-v3
 uv run hf-explorer serve Qwen/Qwen3-30B-A3B
 
-# List built-in offline architecture presets
+# List built-in offline architecture presets (grouped by Dense, MoE, Hybrid SSM, Encoder/Vision)
 uv run hf-explorer presets
 
 # Export a model's Unified X-Ray JSON IR from the CLI
@@ -29,7 +29,7 @@ uv run hf-explorer trace llama-3-8b -o llama3.json
 ## Development
 
 ```bash
-# Run backend acceptance tests (8 modern HF architectures + safetensors header reader)
+# Run backend acceptance tests (21 modern HF architectures + safetensors header reader + server/cache)
 uv run pytest
 
 # Rebuild the React/TypeScript frontend bundle into src/hf_explorer/static/

@@ -2,21 +2,27 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
+import time
 from collections import OrderedDict
 from pathlib import Path
 from typing import Any
 
+import transformers
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from .resolver import list_presets
+from .resolver import list_presets, normalize_model_target
 from .schema import ModelIR, PresetSummary
 from .tracer import trace_model
 
 STATIC_DIR = Path(__file__).parent / "static"
+IR_CACHE_DIR = Path.home() / ".cache" / "hf-explorer" / "ir-cache"
+_IR_CACHE_SCHEMA_REV = "2.1"
 
 
 class TraceRequest(BaseModel):
@@ -35,30 +41,214 @@ class HubSearchHit(BaseModel):
     library_name: str | None = None
 
 
+class RecentModelSummary(BaseModel):
+    target: str
+    revision: str = "main"
+    display_name: str
+    source_kind: str = "preset"
+    total_params: int = 0
+    active_params: int = 0
+    weight_dtype_summary: str = ""
+    fetch_safetensors_meta: bool = True
+    updated_at: float = 0.0
+
+
 class PresetsResponse(BaseModel):
     initial_model: str | None = None
+    transformers_version: str = transformers.__version__
     presets: list[PresetSummary]
+    recent: list[RecentModelSummary] = Field(default_factory=list)
 
 
 class _IRCache:
-    def __init__(self, maxsize: int = 16) -> None:
+    """Two-tier LRU (in-memory + persistent JSON disk cache in `~/.cache/hf-explorer/ir-cache`)."""
+
+    def __init__(self, maxsize: int = 16, cache_dir: Path | None = IR_CACHE_DIR) -> None:
         self._data: OrderedDict[tuple[Any, ...], ModelIR] = OrderedDict()
         self._maxsize = maxsize
+        self._cache_dir = cache_dir
+        self._index_path = (cache_dir / "index.json") if cache_dir is not None else None
+        self._index: dict[str, dict[str, Any]] = self._load_index()
+
+    def _key_hash(self, key: tuple[Any, ...]) -> str:
+        payload = json.dumps(
+            [*key, transformers.__version__, _IR_CACHE_SCHEMA_REV],
+            sort_keys=False,
+            separators=(",", ":"),
+        )
+        return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:24]
+
+    def _load_index(self) -> dict[str, dict[str, Any]]:
+        if self._index_path is None or not self._index_path.exists():
+            return {}
+        try:
+            raw = json.loads(self._index_path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                return raw
+        except Exception:
+            pass
+        return {}
+
+    def _save_index(self) -> None:
+        if self._index_path is None or self._cache_dir is None:
+            return
+        try:
+            self._cache_dir.mkdir(parents=True, exist_ok=True)
+            tmp = self._index_path.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(self._index, indent=2), encoding="utf-8")
+            tmp.replace(self._index_path)
+        except Exception:
+            pass
+
+    def cached_preset_ids(self) -> set[str]:
+        ids: set[str] = set()
+        for entry in self._index.values():
+            if (
+                entry.get("source_kind") == "preset"
+                and entry.get("transformers_version") == transformers.__version__
+                and entry.get("schema_rev") == _IR_CACHE_SCHEMA_REV
+                and isinstance(entry.get("target"), str)
+                and self._cache_dir is not None
+                and (self._cache_dir / f"{entry.get('hash')}.json").exists()
+            ):
+                ids.add(entry["target"])
+        for key in self._data:
+            if isinstance(key[0], str):
+                ids.add(key[0])
+        return ids
+
+    def recent_models(self, limit: int = 10) -> list[RecentModelSummary]:
+        by_target: dict[tuple[str, str], dict[str, Any]] = {}
+        for entry in self._index.values():
+            if (
+                entry.get("transformers_version") != transformers.__version__
+                or entry.get("schema_rev") != _IR_CACHE_SCHEMA_REV
+            ):
+                continue
+            t = entry.get("target")
+            rev = entry.get("revision", "main")
+            if not isinstance(t, str):
+                continue
+            if self._cache_dir is not None and not (self._cache_dir / f"{entry.get('hash')}.json").exists():
+                continue
+            k = (t, str(rev))
+            if k not in by_target or float(entry.get("updated_at", 0)) > float(by_target[k].get("updated_at", 0)):
+                by_target[k] = entry
+        ordered = sorted(by_target.values(), key=lambda x: float(x.get("updated_at", 0)), reverse=True)
+        out: list[RecentModelSummary] = []
+        for e in ordered[:limit]:
+            out.append(
+                RecentModelSummary(
+                    target=str(e["target"]),
+                    revision=str(e.get("revision", "main")),
+                    display_name=str(e.get("display_name") or e["target"]),
+                    source_kind=str(e.get("source_kind") or "preset"),
+                    total_params=int(e.get("total_params") or 0),
+                    active_params=int(e.get("active_params") or 0),
+                    weight_dtype_summary=str(e.get("weight_dtype_summary") or ""),
+                    fetch_safetensors_meta=bool(e.get("fetch_safetensors_meta", True)),
+                    updated_at=float(e.get("updated_at") or 0.0),
+                )
+            )
+        return out
 
     def get(self, key: tuple[Any, ...]) -> ModelIR | None:
-        if key not in self._data:
+        if key in self._data:
+            self._data.move_to_end(key)
+            self._touch_index(key)
+            return self._data[key]
+        if self._cache_dir is None:
             return None
+        h = self._key_hash(key)
+        fp = self._cache_dir / f"{h}.json"
+        if not fp.exists():
+            return None
+        try:
+            ir = ModelIR.model_validate_json(fp.read_text(encoding="utf-8"))
+        except Exception:
+            return None
+        self._data[key] = ir
         self._data.move_to_end(key)
-        return self._data[key]
+        while len(self._data) > self._maxsize:
+            self._data.popitem(last=False)
+        self._touch_index(key, ir=ir)
+        return ir
+
+    def _touch_index(self, key: tuple[Any, ...], ir: ModelIR | None = None) -> None:
+        h = self._key_hash(key)
+        entry = self._index.get(h)
+        if entry is not None:
+            entry["updated_at"] = time.time()
+            self._save_index()
+        elif ir is not None:
+            self._record_index(key, ir)
+
+    def _record_index(self, key: tuple[Any, ...], ir: ModelIR) -> None:
+        h = self._key_hash(key)
+        target, revision, _b, _s, fetch_st = key
+        self._index[h] = {
+            "hash": h,
+            "target": target,
+            "revision": revision,
+            "display_name": ir.model.display_name,
+            "source_kind": ir.model.source_kind,
+            "total_params": ir.model.total_params,
+            "active_params": ir.model.active_params,
+            "weight_dtype_summary": ir.model.weight_dtype_summary,
+            "fetch_safetensors_meta": bool(fetch_st),
+            "transformers_version": transformers.__version__,
+            "schema_rev": _IR_CACHE_SCHEMA_REV,
+            "updated_at": time.time(),
+        }
+        self._save_index()
 
     def put(self, key: tuple[Any, ...], value: ModelIR) -> None:
         self._data[key] = value
         self._data.move_to_end(key)
         while len(self._data) > self._maxsize:
             self._data.popitem(last=False)
+        if self._cache_dir is not None:
+            try:
+                self._cache_dir.mkdir(parents=True, exist_ok=True)
+                h = self._key_hash(key)
+                fp = self._cache_dir / f"{h}.json"
+                tmp = self._cache_dir / f"{h}.json.tmp"
+                tmp.write_text(value.model_dump_json(), encoding="utf-8")
+                tmp.replace(fp)
+                self._record_index(key, value)
+            except Exception:
+                pass
 
 
-def create_app(initial_model: str | None = None) -> FastAPI:
+def _format_trace_http_error(target: str, exc: Exception) -> HTTPException:
+    """Convert raw HF Hub / resolver exceptions into actionable HTTP responses."""
+    cls_name = type(exc).__name__
+    msg = str(exc)
+    low = msg.lower()
+    if (
+        "gatedrepoerror" in cls_name.lower()
+        or "gated repo" in low
+        or "cannot access gated repo" in low
+        or "401 client error" in low
+        or "403 client error" in low
+    ):
+        return HTTPException(
+            status_code=403,
+            detail=(
+                f"Access to '{target}' is gated on Hugging Face Hub. "
+                f"Request access on https://huggingface.co/{target}, then run `hf auth login` "
+                f"(or set HF_TOKEN) and retry."
+            ),
+        )
+    if "repositorynotfounderror" in cls_name.lower() or "404 client error" in low:
+        return HTTPException(
+            status_code=404,
+            detail=f"Model '{target}' was not found on Hugging Face Hub or locally ({cls_name}). Check the org/repo spelling or revision.",
+        )
+    return HTTPException(status_code=400, detail=f"Failed to trace '{target}': {cls_name}: {exc}")
+
+
+def create_app(initial_model: str | None = None, cache_dir: Path | None = IR_CACHE_DIR) -> FastAPI:
     app = FastAPI(title="hf-explorer", version="0.1.0")
     app.add_middleware(
         CORSMiddleware,
@@ -67,7 +257,7 @@ def create_app(initial_model: str | None = None) -> FastAPI:
         allow_methods=["*"],
         allow_headers=["*"],
     )
-    cache = _IRCache(maxsize=16)
+    cache = _IRCache(maxsize=16, cache_dir=cache_dir)
 
     @app.get("/api/health")
     def health() -> dict[str, str]:
@@ -75,24 +265,30 @@ def create_app(initial_model: str | None = None) -> FastAPI:
 
     @app.get("/api/presets", response_model=PresetsResponse)
     def get_presets() -> PresetsResponse:
-        return PresetsResponse(initial_model=initial_model, presets=list_presets())
+        return PresetsResponse(
+            initial_model=initial_model,
+            transformers_version=transformers.__version__,
+            presets=list_presets(cached_ids=cache.cached_preset_ids()),
+            recent=cache.recent_models(limit=10),
+        )
 
     @app.post("/api/models/trace", response_model=ModelIR)
     def post_trace_model(req: TraceRequest) -> ModelIR:
-        key = (req.target.strip(), req.revision, req.batch_size, req.seq_len, req.fetch_safetensors_meta)
+        norm_target, norm_rev = normalize_model_target(req.target, req.revision)
+        key = (norm_target, norm_rev, req.batch_size, req.seq_len, req.fetch_safetensors_meta)
         cached = cache.get(key)
         if cached is not None:
             return cached
         try:
             ir = trace_model(
-                req.target.strip(),
-                revision=req.revision,
+                norm_target,
+                revision=norm_rev,
                 batch_size=req.batch_size,
                 seq_len=req.seq_len,
                 fetch_safetensors_meta=req.fetch_safetensors_meta,
             )
         except Exception as exc:
-            raise HTTPException(status_code=400, detail=f"Failed to trace '{req.target}': {type(exc).__name__}: {exc}")
+            raise _format_trace_http_error(norm_target, exc)
         cache.put(key, ir)
         return ir
 

@@ -75,8 +75,24 @@ def trace_cmd(
 @main.command("presets")
 def presets_cmd() -> None:
     """List built-in offline Hugging Face architecture presets."""
+    cat_titles = {
+        "dense": "Dense Baselines",
+        "moe": "Frontier Sparse MoE",
+        "hybrid_ssm": "Hybrid SSM & Linear-Attention",
+        "encoder_vision": "Encoders, Seq2Seq & Vision",
+    }
+    by_cat: dict[str, list] = {}
     for p in list_presets():
-        click.echo(f"{p.id:<18} {p.approx_params:<16} {p.display_name}")
+        by_cat.setdefault(p.category, []).append(p)
+    for cat in ("dense", "moe", "hybrid_ssm", "encoder_vision"):
+        items = by_cat.get(cat)
+        if not items:
+            continue
+        click.echo(f"\n[{cat_titles[cat]}]")
+        for p in items:
+            click.echo(
+                f"  {p.id:<20} {p.approx_params:<19} {p.precision:<12} {p.attention_kind:<26} {p.routing_summary}"
+            )
 
 
 if __name__ == "__main__":

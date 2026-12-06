@@ -177,6 +177,17 @@ export function evalShapeParts(
       const k = parseInt(s.slice(2), 10) || 1;
       names.push(`S·${k}`);
       nums.push(S * k);
+    } else if (s.startsWith('S+ceil(S/')) {
+      const closeIdx = s.indexOf(')');
+      const c = parseInt(s.slice(9, closeIdx), 10) || 4;
+      const tail = closeIdx >= 0 ? s.slice(closeIdx + 1) : '';
+      const off = tail.startsWith('+') ? parseInt(tail.slice(1), 10) || 0 : 0;
+      names.push(s);
+      nums.push(S + Math.ceil(S / c) + off);
+    } else if (s.startsWith('S+floor(S/') && s.endsWith(')')) {
+      const c = parseInt(s.slice(10, -1), 10) || 4;
+      names.push(s);
+      nums.push(S + Math.floor(S / c));
     } else if (s.startsWith('S+')) {
       const k = parseInt(s.slice(2), 10) || 0;
       names.push(s);
@@ -185,14 +196,20 @@ export function evalShapeParts(
       const k = parseInt(s.slice(2), 10) || 0;
       names.push(s);
       nums.push(Math.max(0, S - k));
-    } else if (s.startsWith('pad(S,') && s.endsWith(')')) {
-      const c = parseInt(s.slice(6, -1), 10) || 64;
+    } else if (s.startsWith('pad(S,')) {
+      const closeIdx = s.indexOf(')');
+      const c = parseInt(s.slice(6, closeIdx), 10) || 64;
+      const tail = closeIdx >= 0 ? s.slice(closeIdx + 1) : '';
+      const off = tail.startsWith('+') ? parseInt(tail.slice(1), 10) || 0 : 0;
       names.push(s);
-      nums.push(Math.ceil(S / c) * c);
-    } else if (s.startsWith('ceil(S/') && s.endsWith(')')) {
-      const c = parseInt(s.slice(7, -1), 10) || 64;
+      nums.push(Math.ceil(S / c) * c + off);
+    } else if (s.startsWith('ceil(S/')) {
+      const closeIdx = s.indexOf(')');
+      const c = parseInt(s.slice(7, closeIdx), 10) || 64;
+      const tail = closeIdx >= 0 ? s.slice(closeIdx + 1) : '';
+      const off = tail.startsWith('+') ? parseInt(tail.slice(1), 10) || 0 : 0;
       names.push(s);
-      nums.push(Math.ceil(S / c));
+      nums.push(Math.ceil(S / c) + off);
     } else if (s.includes('(') && s.endsWith(')')) {
       const [axis, rest] = s.split('(');
       names.push(axis);

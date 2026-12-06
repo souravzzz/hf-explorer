@@ -53,12 +53,45 @@ def extract_moe_routing(config: Any) -> MoERoutingSpec | None:
         or getattr(text_cfg, "num_local_experts", None)
         or getattr(text_cfg, "n_routed_experts", None)
     )
-    raw_top_k = getattr(text_cfg, "num_experts_per_tok", None)
+    raw_top_k = (
+        getattr(text_cfg, "num_experts_per_tok", None)
+        or getattr(text_cfg, "top_k_experts", None)
+        or getattr(text_cfg, "experts_per_token", None)
+    )
     n_experts = _positive_int(raw_experts)
     top_k = _positive_int(raw_top_k)
     if n_experts is None or top_k is None:
         return None
     return MoERoutingSpec(num_experts=n_experts, top_k=top_k)
+
+
+def _safe_cfg_attr(cfg: Any, attr: str, mod: torch.nn.Module | None = None) -> Any:
+    """Safely read a config/module attribute, supporting heterogeneous `per_layer_config` (e.g. Gemma 4)."""
+    if mod is not None:
+        val = getattr(mod, attr, None)
+        if val is not None:
+            return val
+        layer_idx = getattr(mod, "layer_idx", None)
+        per_layer = getattr(cfg, "per_layer_config", None)
+        if isinstance(layer_idx, int) and isinstance(per_layer, (list, tuple)) and 0 <= layer_idx < len(per_layer):
+            try:
+                lv = getattr(per_layer[layer_idx], attr, None)
+                if lv is not None:
+                    return lv
+            except Exception:
+                pass
+    try:
+        return getattr(cfg, attr, None)
+    except Exception:
+        # Heterogeneous configs (e.g. Gemma4TextConfig) raise AmbiguousGlobalPerLayerAttributeError
+        # when reading per-layer attributes globally; fall back to layer 0 if available.
+        per_layer = getattr(cfg, "per_layer_config", None)
+        if isinstance(per_layer, (list, tuple)) and per_layer:
+            try:
+                return getattr(per_layer[0], attr, None)
+            except Exception:
+                return None
+        return None
 
 
 def extract_named_axes(config: Any, batch_size: int, seq_len: int) -> list[NamedAxis]:
@@ -68,22 +101,26 @@ def extract_named_axes(config: Any, batch_size: int, seq_len: int) -> list[Named
         NamedAxis(symbol="KV", label="kv_cache", value=0, editable=True),
     ]
     text_cfg = getattr(config, "text_config", None) or config
-    vocab = getattr(text_cfg, "vocab_size", None)
-    hidden = getattr(text_cfg, "hidden_size", None) or getattr(text_cfg, "n_embd", None) or getattr(text_cfg, "d_model", None)
-    heads = getattr(text_cfg, "num_attention_heads", None) or getattr(text_cfg, "n_head", None) or getattr(text_cfg, "num_heads", None)
-    kv_heads = getattr(text_cfg, "num_key_value_heads", None)
-    head_dim = getattr(text_cfg, "head_dim", None) or getattr(text_cfg, "d_kv", None)
+    vocab = _safe_cfg_attr(text_cfg, "vocab_size")
+    hidden = _safe_cfg_attr(text_cfg, "hidden_size") or _safe_cfg_attr(text_cfg, "n_embd") or _safe_cfg_attr(text_cfg, "d_model")
+    heads = _safe_cfg_attr(text_cfg, "num_attention_heads") or _safe_cfg_attr(text_cfg, "n_head") or _safe_cfg_attr(text_cfg, "num_heads")
+    kv_heads = _safe_cfg_attr(text_cfg, "num_key_value_heads")
+    head_dim = _safe_cfg_attr(text_cfg, "head_dim") or _safe_cfg_attr(text_cfg, "d_kv")
     if head_dim is None and hidden and heads:
         head_dim = int(hidden) // int(heads)
-    inter = getattr(text_cfg, "intermediate_size", None) or getattr(text_cfg, "d_ff", None)
-    moe_inter = getattr(text_cfg, "moe_intermediate_size", None)
+    inter = _safe_cfg_attr(text_cfg, "intermediate_size") or _safe_cfg_attr(text_cfg, "d_ff")
+    moe_inter = _safe_cfg_attr(text_cfg, "moe_intermediate_size")
     n_experts = (
-        getattr(text_cfg, "num_experts", None)
-        or getattr(text_cfg, "num_local_experts", None)
-        or getattr(text_cfg, "n_routed_experts", None)
+        _safe_cfg_attr(text_cfg, "num_experts")
+        or _safe_cfg_attr(text_cfg, "num_local_experts")
+        or _safe_cfg_attr(text_cfg, "n_routed_experts")
     )
-    top_k = getattr(text_cfg, "num_experts_per_tok", None)
-    kv_lora = getattr(text_cfg, "kv_lora_rank", None)
+    top_k = (
+        _safe_cfg_attr(text_cfg, "num_experts_per_tok")
+        or _safe_cfg_attr(text_cfg, "top_k_experts")
+        or _safe_cfg_attr(text_cfg, "experts_per_token")
+    )
+    kv_lora = _safe_cfg_attr(text_cfg, "kv_lora_rank")
 
     for sym, label, val in [
         ("V", "vocab", vocab),
@@ -122,19 +159,19 @@ def solve_symbolic_shape_dual(
         return []
 
     text_cfg = getattr(config, "text_config", None) or config
-    vocab = getattr(text_cfg, "vocab_size", None)
-    hidden = getattr(text_cfg, "hidden_size", None) or getattr(text_cfg, "n_embd", None) or getattr(text_cfg, "d_model", None)
-    heads = getattr(text_cfg, "num_attention_heads", None) or getattr(text_cfg, "n_head", None) or getattr(text_cfg, "num_heads", None)
-    kv_heads = getattr(text_cfg, "num_key_value_heads", None)
-    head_dim = getattr(text_cfg, "head_dim", None) or getattr(text_cfg, "d_kv", None)
+    vocab = _safe_cfg_attr(text_cfg, "vocab_size")
+    hidden = _safe_cfg_attr(text_cfg, "hidden_size") or _safe_cfg_attr(text_cfg, "n_embd") or _safe_cfg_attr(text_cfg, "d_model")
+    heads = _safe_cfg_attr(text_cfg, "num_attention_heads") or _safe_cfg_attr(text_cfg, "n_head") or _safe_cfg_attr(text_cfg, "num_heads")
+    kv_heads = _safe_cfg_attr(text_cfg, "num_key_value_heads")
+    head_dim = _safe_cfg_attr(text_cfg, "head_dim") or _safe_cfg_attr(text_cfg, "d_kv")
     if head_dim is None and hidden and heads:
         head_dim = int(hidden) // int(heads)
     n_experts = (
-        getattr(text_cfg, "num_experts", None)
-        or getattr(text_cfg, "num_local_experts", None)
-        or getattr(text_cfg, "n_routed_experts", None)
+        _safe_cfg_attr(text_cfg, "num_experts")
+        or _safe_cfg_attr(text_cfg, "num_local_experts")
+        or _safe_cfg_attr(text_cfg, "n_routed_experts")
     )
-    moe_inter = getattr(text_cfg, "moe_intermediate_size", None)
+    moe_inter = _safe_cfg_attr(text_cfg, "moe_intermediate_size")
 
     def label_constant(dim: int, idx: int, rank: int) -> str | int:
         if vocab and dim == vocab:
@@ -208,15 +245,39 @@ def solve_symbolic_shape_dual(
                 offset = d1 - s1
                 out.append(f"S+{offset}" if offset > 0 else f"S{offset}")
             else:
-                # Check common chunk/compression strides (e.g. QSA compress_ratio=4, DeltaNet chunk=64)
+                # Check common chunk/compression strides (e.g. QSA compress_ratio=4, DeepSeek-V4 S+ceil(S/4)+k, DeltaNet chunk=64)
                 matched_chunk = False
                 for chunk in (2, 4, 8, 16, 32, 64, 128, 256):
-                    if d1 == math.ceil(s1 / chunk) * chunk and d2 == math.ceil(s2 / chunk) * chunk:
+                    p1, p2 = math.ceil(s1 / chunk) * chunk, math.ceil(s2 / chunk) * chunk
+                    if d1 == p1 and d2 == p2:
                         out.append(f"pad(S,{chunk})")
                         matched_chunk = True
                         break
-                    if d1 == math.ceil(s1 / chunk) and d2 == math.ceil(s2 / chunk):
+                    if (d1 - p1) == (d2 - p2) and 0 < (d1 - p1) <= 32:
+                        out.append(f"pad(S,{chunk})+{d1 - p1}")
+                        matched_chunk = True
+                        break
+                    c1, c2 = math.ceil(s1 / chunk), math.ceil(s2 / chunk)
+                    if d1 == c1 and d2 == c2:
                         out.append(f"ceil(S/{chunk})")
+                        matched_chunk = True
+                        break
+                    if (d1 - c1) == (d2 - c2) and 0 < (d1 - c1) <= 16:
+                        out.append(f"ceil(S/{chunk})+{d1 - c1}")
+                        matched_chunk = True
+                        break
+                    sc1, sc2 = s1 + c1, s2 + c2
+                    if d1 == sc1 and d2 == sc2:
+                        out.append(f"S+ceil(S/{chunk})")
+                        matched_chunk = True
+                        break
+                    if (d1 - sc1) == (d2 - sc2) and 0 < (d1 - sc1) <= 16:
+                        out.append(f"S+ceil(S/{chunk})+{d1 - sc1}")
+                        matched_chunk = True
+                        break
+                    sf1, sf2 = s1 + (s1 // chunk), s2 + (s2 // chunk)
+                    if d1 == sf1 and d2 == sf2:
+                        out.append(f"S+floor(S/{chunk})")
                         matched_chunk = True
                         break
                 if not matched_chunk:
@@ -277,6 +338,20 @@ def eval_concrete_shape(
                 out.append(seq_len * int(s[2:]))
             except ValueError:
                 out.append(fb)
+        elif s.startswith("S+ceil(S/"):
+            try:
+                inner, _, tail = s[9:].partition(")")
+                c = int(inner)
+                off = int(tail[1:]) if tail.startswith("+") else 0
+                out.append(seq_len + math.ceil(seq_len / c) + off)
+            except ValueError:
+                out.append(fb)
+        elif s.startswith("S+floor(S/") and s.endswith(")"):
+            try:
+                c = int(s[10:-1])
+                out.append(seq_len + (seq_len // c))
+            except ValueError:
+                out.append(fb)
         elif s.startswith("S+"):
             try:
                 out.append(seq_len + int(s[2:]))
@@ -287,16 +362,20 @@ def eval_concrete_shape(
                 out.append(max(0, seq_len - int(s[2:])))
             except ValueError:
                 out.append(fb)
-        elif s.startswith("pad(S,") and s.endswith(")"):
+        elif s.startswith("pad(S,"):
             try:
-                c = int(s[6:-1])
-                out.append(math.ceil(seq_len / c) * c)
+                inner, _, tail = s[6:].partition(")")
+                c = int(inner)
+                off = int(tail[1:]) if tail.startswith("+") else 0
+                out.append(math.ceil(seq_len / c) * c + off)
             except ValueError:
                 out.append(fb)
-        elif s.startswith("ceil(S/") and s.endswith(")"):
+        elif s.startswith("ceil(S/"):
             try:
-                c = int(s[7:-1])
-                out.append(math.ceil(seq_len / c))
+                inner, _, tail = s[7:].partition(")")
+                c = int(inner)
+                off = int(tail[1:]) if tail.startswith("+") else 0
+                out.append(math.ceil(seq_len / c) + off)
             except ValueError:
                 out.append(fb)
         elif "(" in s and s.endswith(")"):
@@ -575,27 +654,27 @@ def estimate_leaf_metrics(
 
     if family == "attention" and mod is not None and not isinstance(mod, torch.nn.Linear):
         heads = (
-            getattr(text_cfg, "num_attention_heads", None)
-            or getattr(text_cfg, "n_head", None)
-            or getattr(text_cfg, "num_heads", None)
+            _safe_cfg_attr(text_cfg, "num_attention_heads", mod)
+            or _safe_cfg_attr(text_cfg, "n_head", mod)
+            or _safe_cfg_attr(text_cfg, "num_heads", mod)
         )
-        kv_heads = getattr(text_cfg, "num_key_value_heads", None) or heads
+        kv_heads = _safe_cfg_attr(text_cfg, "num_key_value_heads", mod) or heads
         hidden = (
-            getattr(text_cfg, "hidden_size", None)
-            or getattr(text_cfg, "n_embd", None)
-            or getattr(text_cfg, "d_model", None)
+            _safe_cfg_attr(text_cfg, "hidden_size", mod)
+            or _safe_cfg_attr(text_cfg, "n_embd", mod)
+            or _safe_cfg_attr(text_cfg, "d_model", mod)
         )
-        head_dim = getattr(text_cfg, "head_dim", None) or getattr(text_cfg, "d_kv", None)
+        head_dim = _safe_cfg_attr(text_cfg, "head_dim", mod) or _safe_cfg_attr(text_cfg, "d_kv", mod)
         if head_dim is None and hidden and heads:
             head_dim = int(hidden) // int(heads)
 
-        kv_lora_rank = getattr(text_cfg, "kv_lora_rank", None)
-        qk_nope_dim = getattr(text_cfg, "qk_nope_head_dim", None)
-        qk_rope_dim = getattr(text_cfg, "qk_rope_head_dim", None)
-        v_head_dim = getattr(text_cfg, "v_head_dim", None)
+        kv_lora_rank = _safe_cfg_attr(text_cfg, "kv_lora_rank", mod)
+        qk_nope_dim = _safe_cfg_attr(text_cfg, "qk_nope_head_dim", mod)
+        qk_rope_dim = _safe_cfg_attr(text_cfg, "qk_rope_head_dim", mod)
+        v_head_dim = _safe_cfg_attr(text_cfg, "v_head_dim", mod)
 
         if kv_lora_rank and heads:
-            # Multi-Head Latent Attention (DeepSeek-V2 / V3 / R1):
+            # Multi-Head Latent Attention (DeepSeek-V2 / V3 / R1 / GLM-5.3):
             # Q@K^T uses (qk_nope + qk_rope), P@V uses v_head_dim
             d_qk = int(qk_nope_dim or 0) + int(qk_rope_dim or 0) or int(head_dim or 128)
             d_v = int(v_head_dim or head_dim or 128)
@@ -611,24 +690,45 @@ def estimate_leaf_metrics(
 
         sw = getattr(mod, "sliding_window", None)
         if sw is None and getattr(mod, "layer_type", None) == "sliding_attention":
-            sw = getattr(text_cfg, "sliding_window", None)
+            sw = _safe_cfg_attr(text_cfg, "sliding_window", mod)
         if sw is not None and int(sw) > 0:
             kv_window = int(sw)
 
-    # Recurrent state bytes for SSM / Gated DeltaNet layers (O(1) per sequence, independent of S/KV)
+    # Recurrent state bytes for SSM / Mamba-2 / Gated DeltaNet layers (O(1) per sequence, independent of S/KV)
     state_bytes = 0
     if family == "ssm" and mod is not None:
-        num_v_heads = getattr(mod, "num_v_heads", None) or getattr(text_cfg, "linear_num_value_heads", None)
-        head_k_dim = getattr(mod, "head_k_dim", None) or getattr(text_cfg, "linear_key_head_dim", None)
-        head_v_dim = getattr(mod, "head_v_dim", None) or getattr(text_cfg, "linear_value_head_dim", None)
+        num_v_heads = getattr(mod, "num_v_heads", None) or _safe_cfg_attr(text_cfg, "linear_num_value_heads", mod)
+        head_k_dim = getattr(mod, "head_k_dim", None) or _safe_cfg_attr(text_cfg, "linear_key_head_dim", mod)
+        head_v_dim = getattr(mod, "head_v_dim", None) or _safe_cfg_attr(text_cfg, "linear_value_head_dim", mod)
         conv_dim = getattr(mod, "conv_dim", None)
-        conv_k = getattr(mod, "conv_kernel_size", None) or getattr(text_cfg, "linear_conv_kernel_dim", None) or 4
+        conv_k = (
+            getattr(mod, "conv_kernel_size", None)
+            or getattr(mod, "d_conv", None)
+            or _safe_cfg_attr(text_cfg, "linear_conv_kernel_dim", mod)
+            or _safe_cfg_attr(text_cfg, "conv_kernel", mod)
+            or 4
+        )
         if num_v_heads and head_k_dim and head_v_dim:
-            # Recurrent state S_t: [num_v_heads, head_k_dim, head_v_dim] in fp32/act dtype
+            # Gated DeltaNet recurrent state S_t: [num_v_heads, head_k_dim, head_v_dim]
             state_elems = int(num_v_heads) * int(head_k_dim) * int(head_v_dim)
             if conv_dim:
                 state_elems += int(conv_dim) * max(1, int(conv_k) - 1)
             state_bytes = round(state_elems * act_bytes_per_elem)
+        else:
+            # Mamba-2 / Nemotron-H SSD recurrent state: [num_heads, head_dim, ssm_state_size] + conv buffer
+            m_heads = getattr(mod, "num_heads", None) or _safe_cfg_attr(text_cfg, "mamba_num_heads", mod) or _safe_cfg_attr(text_cfg, "num_heads", mod)
+            m_hdim = getattr(mod, "head_dim", None) or _safe_cfg_attr(text_cfg, "mamba_head_dim", mod) or _safe_cfg_attr(text_cfg, "head_dim", mod)
+            m_state = (
+                getattr(mod, "ssm_state_size", None)
+                or getattr(mod, "state_size", None)
+                or _safe_cfg_attr(text_cfg, "ssm_state_size", mod)
+                or _safe_cfg_attr(text_cfg, "state_size", mod)
+            )
+            if m_heads and m_hdim and m_state:
+                state_elems = int(m_heads) * int(m_hdim) * int(m_state)
+                m_conv_dim = getattr(mod, "conv_dim", None) or (int(m_heads) * int(m_hdim))
+                state_elems += int(m_conv_dim) * max(1, int(conv_k) - 1)
+                state_bytes = round(state_elems * act_bytes_per_elem)
 
     act_elems, act_bytes = _activation_per_token(outputs or [], trace_batch, trace_seq)
 

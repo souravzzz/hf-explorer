@@ -535,12 +535,33 @@ def _extract_quant_rule_for_param(
             zero_bits=0.0,
         )
 
-    # Fine-grained / FBGEMM / generic FP8 (DeepSeek-V3, Qwen3-FP8, Llama-FP8)
-    if method in ("fp8", "finegrained_fp8", "fbgemm_fp8", "fp_quant"):
+    # Mixed FP8/MXFP8 + FP4 experts (e.g. MiniMax-M3.1-Flash MXFP8+NVFP4 MoE, DeepSeek-V4 FP8+FP4 experts)
+    is_expert_param = ".experts." in param_name or "block_sparse_moe.experts" in param_name
+    if is_expert_param and (
+        str(quant_cfg.get("moe_quant_algo") or "").lower() in ("nvfp4", "fp4")
+        or str(quant_cfg.get("expert_dtype") or "").lower() in ("fp4", "nvfp4", "mxfp4")
+    ):
+        exp_fmt = str(quant_cfg.get("moe_quant_algo") or quant_cfg.get("expert_dtype") or "fp4").lower()
+        ldtype = "nvfp4" if "nvfp4" in exp_fmt else "mxfp4" if "mxfp4" in exp_fmt else "fp4"
+        gsize = int(quant_cfg.get("group_size") or (16 if ldtype == "nvfp4" else 32))
+        return QuantRule(
+            quant_method=ldtype,
+            logical_dtype=ldtype,
+            storage_dtype="U8",
+            bits=4.0,
+            pack_factor=2,
+            group_size=gsize,
+            scale_bits=8.0,
+            zero_bits=0.0,
+        )
+
+    # Fine-grained / FBGEMM / MXFP8 / generic FP8 (DeepSeek-V3/V4, GLM-5.3, MiniMax-M3.1, Qwen3-FP8)
+    if method in ("fp8", "mxfp8", "finegrained_fp8", "fbgemm_fp8", "fp_quant"):
         block_size = quant_cfg.get("weight_block_size")
         block_elems = None
         if isinstance(block_size, (list, tuple)) and len(block_size) == 2:
             block_elems = int(block_size[0]) * int(block_size[1])
+        scale_bits = 8.0 if (method == "mxfp8" or str(quant_cfg.get("scale_fmt") or "").lower() == "ue8m0") else (32.0 if block_elems else 0.0)
         return QuantRule(
             quant_method=method,
             logical_dtype="fp8_e4m3",
@@ -548,7 +569,7 @@ def _extract_quant_rule_for_param(
             bits=8.0,
             pack_factor=1,
             group_size=block_elems,
-            scale_bits=32.0 if block_elems else 0.0,
+            scale_bits=scale_bits if block_elems else 0.0,
             zero_bits=0.0,
             weight_block_size=[int(x) for x in block_size] if isinstance(block_size, (list, tuple)) else None,
         )

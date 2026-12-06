@@ -1,18 +1,101 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Code2, Layers, Loader2, PanelRightOpen } from 'lucide-react';
 import type {
+  ExecMode,
   GraphEdge,
   ModelIR,
   OverlayMode,
+  PresetsResponse,
   PresetSummary,
+  RecentModelSummary,
   SourceRef,
   WhatIfState,
 } from './types/ir';
 import { WhatIfBar } from './components/WhatIfBar';
 import { ModelPicker } from './components/ModelPicker';
+import { ModelCatalog } from './components/ModelCatalog';
 import { DiagramCanvas } from './components/DiagramCanvas';
 import { RightInspector, type InspectorTab } from './components/RightInspector';
 import { getAncestorIds, mapCodeLineToNode, mapNodeToCode } from './lib/sourceSync';
+
+const RECENT_STORAGE_KEY = 'hf-explorer:recent-models:v1';
+
+function readLocalRecent(): RecentModelSummary[] {
+  if (typeof window === 'undefined') return [];
+  try {
+    const raw = window.localStorage.getItem(RECENT_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.slice(0, 10) : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveLocalRecent(entry: RecentModelSummary): RecentModelSummary[] {
+  const existing = readLocalRecent().filter(
+    (r) => !(r.target === entry.target && r.revision === entry.revision)
+  );
+  const next = [entry, ...existing].slice(0, 10);
+  try {
+    window.localStorage.setItem(RECENT_STORAGE_KEY, JSON.stringify(next));
+  } catch {
+    // ignore storage quota failures
+  }
+  return next;
+}
+
+function mergeRecentLists(
+  serverList: RecentModelSummary[],
+  localList: RecentModelSummary[]
+): RecentModelSummary[] {
+  const byKey = new Map<string, RecentModelSummary>();
+  for (const item of [...serverList, ...localList]) {
+    const k = `${item.target}@${item.revision || 'main'}`;
+    const prev = byKey.get(k);
+    if (!prev || (item.updated_at || 0) > (prev.updated_at || 0)) {
+      byKey.set(k, item);
+    }
+  }
+  return Array.from(byKey.values())
+    .sort((a, b) => (b.updated_at || 0) - (a.updated_at || 0))
+    .slice(0, 10);
+}
+
+function readInitialUrlParams(): {
+  model: string | null;
+  revision: string;
+  whatIf: WhatIfState;
+} {
+  const defaults: WhatIfState = {
+    execMode: 'prefill',
+    batchSize: 1,
+    seqLen: 4096,
+    kvLen: 4096,
+  };
+  if (typeof window === 'undefined') {
+    return { model: null, revision: 'main', whatIf: defaults };
+  }
+  const sp = new URLSearchParams(window.location.search);
+  const model = sp.get('model')?.trim() || null;
+  const revision = sp.get('rev')?.trim() || 'main';
+  const modeParam = sp.get('mode');
+  const execMode: ExecMode = modeParam === 'decode' ? 'decode' : 'prefill';
+  const parseClamped = (key: string, fallback: number, min: number, max: number) => {
+    const v = parseInt(sp.get(key) || '', 10);
+    return Number.isFinite(v) ? Math.max(min, Math.min(max, v)) : fallback;
+  };
+  return {
+    model,
+    revision,
+    whatIf: {
+      execMode,
+      batchSize: parseClamped('b', defaults.batchSize, 1, 512),
+      seqLen: parseClamped('s', defaults.seqLen, 1, 131072),
+      kvLen: parseClamped('kv', defaults.kvLen, 1, 131072),
+    },
+  };
+}
 
 function computeDefaultInspectorWidth(): number {
   if (typeof window === 'undefined') return 480;
@@ -20,12 +103,17 @@ function computeDefaultInspectorWidth(): number {
 }
 
 export const App: React.FC = () => {
+  const initialUrl = useMemo(() => readInitialUrlParams(), []);
   const [presets, setPresets] = useState<PresetSummary[]>([]);
+  const [recentModels, setRecentModels] = useState<RecentModelSummary[]>(() => readLocalRecent());
+  const [transformersVersion, setTransformersVersion] = useState<string>('');
   const [ir, setIr] = useState<ModelIR | null>(null);
+  const [activeRevision, setActiveRevision] = useState<string>(initialUrl.revision);
   const [loading, setLoading] = useState(false);
   const [loadingTarget, setLoadingTarget] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [pickerOpen, setPickerOpen] = useState(false);
+  const abortRef = useRef<AbortController | null>(null);
 
   // Diagram state (permanently Top-Down execution order)
   const [expandedIds, setExpandedIds] = useState<Set<string>>(new Set());
@@ -53,72 +141,186 @@ export const App: React.FC = () => {
   } | null>(null);
 
   // Live Prefill / Decode What-If state (no global weight precision override!)
-  const [whatIf, setWhatIf] = useState<WhatIfState>({
-    execMode: 'prefill',
-    batchSize: 1,
-    seqLen: 4096,
-    kvLen: 4096,
-  });
+  const [whatIf, setWhatIf] = useState<WhatIfState>(initialUrl.whatIf);
 
-  const loadModel = useCallback(async (target: string, fetchSafetensors = true) => {
-    setLoading(true);
-    setLoadingTarget(target);
-    setError(null);
+  const refreshCatalogMeta = useCallback(async () => {
     try {
-      const res = await fetch('/api/models/trace', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          target,
-          batch_size: 1,
-          seq_len: 16,
-          fetch_safetensors_meta: fetchSafetensors,
-        }),
-      });
-      if (!res.ok) {
-        const body = await res.json().catch(() => ({ detail: res.statusText }));
-        throw new Error(body.detail || `HTTP ${res.status}`);
-      }
-      const data: ModelIR = await res.json();
-      setIr(data);
-      setExpandedIds(new Set());
-      setSelectedNodeId(null);
-      setSelectedEdge(null);
-      setFocusOrigin(null);
-      setLineMatchInfo(null);
-      const primary =
-        Object.values(data.sources).find((s) => s.is_primary)?.file_id ||
-        Object.keys(data.sources)[0] ||
-        '';
-      setActiveFile(primary);
-      setScrollToLine(null);
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
-    } finally {
-      setLoading(false);
-      setLoadingTarget(null);
+      const res = await fetch('/api/presets');
+      if (!res.ok) return null;
+      const data: PresetsResponse = await res.json();
+      setPresets(data.presets);
+      setTransformersVersion(data.transformers_version || '');
+      setRecentModels(mergeRecentLists(data.recent || [], readLocalRecent()));
+      return data;
+    } catch {
+      return null;
     }
   }, []);
 
+  const syncUrlParams = useCallback(
+    (modelId: string | null, rev: string, wi: WhatIfState) => {
+      if (typeof window === 'undefined') return;
+      const url = new URL(window.location.href);
+      if (modelId) {
+        url.searchParams.set('model', modelId);
+        if (rev && rev !== 'main') {
+          url.searchParams.set('rev', rev);
+        } else {
+          url.searchParams.delete('rev');
+        }
+        url.searchParams.set('mode', wi.execMode);
+        url.searchParams.set('b', String(wi.batchSize));
+        if (wi.execMode === 'decode') {
+          url.searchParams.set('kv', String(wi.kvLen));
+          url.searchParams.delete('s');
+        } else {
+          url.searchParams.set('s', String(wi.seqLen));
+          url.searchParams.delete('kv');
+        }
+      } else {
+        url.searchParams.delete('model');
+        url.searchParams.delete('rev');
+        url.searchParams.delete('mode');
+        url.searchParams.delete('b');
+        url.searchParams.delete('s');
+        url.searchParams.delete('kv');
+      }
+      window.history.replaceState({}, '', url.toString());
+    },
+    []
+  );
+
+  const cancelLoading = useCallback(() => {
+    if (abortRef.current) {
+      abortRef.current.abort();
+      abortRef.current = null;
+    }
+    setLoading(false);
+    setLoadingTarget(null);
+  }, []);
+
+  const loadModel = useCallback(
+    async (target: string, fetchSafetensors = true, revision = 'main') => {
+      if (abortRef.current) {
+        abortRef.current.abort();
+      }
+      const controller = new AbortController();
+      abortRef.current = controller;
+      const rev = (revision || 'main').trim() || 'main';
+      setLoading(true);
+      setLoadingTarget(rev !== 'main' ? `${target}@${rev}` : target);
+      setError(null);
+      try {
+        const res = await fetch('/api/models/trace', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          signal: controller.signal,
+          body: JSON.stringify({
+            target,
+            revision: rev,
+            batch_size: 1,
+            seq_len: 16,
+            fetch_safetensors_meta: fetchSafetensors,
+          }),
+        });
+        if (!res.ok) {
+          const body = await res.json().catch(() => ({ detail: res.statusText }));
+          throw new Error(body.detail || `HTTP ${res.status}`);
+        }
+        const data: ModelIR = await res.json();
+        if (controller.signal.aborted) return;
+        setIr(data);
+        setActiveRevision(rev);
+        setExpandedIds(new Set());
+        setSelectedNodeId(null);
+        setSelectedEdge(null);
+        setFocusOrigin(null);
+        setLineMatchInfo(null);
+        const primary =
+          Object.values(data.sources).find((s) => s.is_primary)?.file_id ||
+          Object.keys(data.sources)[0] ||
+          '';
+        setActiveFile(primary);
+        setScrollToLine(null);
+
+        const nextLocal = saveLocalRecent({
+          target: data.model.id,
+          revision: rev,
+          display_name: data.model.display_name,
+          source_kind: data.model.source_kind,
+          total_params: data.model.total_params,
+          active_params: data.model.active_params,
+          weight_dtype_summary: data.model.weight_dtype_summary,
+          fetch_safetensors_meta: fetchSafetensors,
+          updated_at: Date.now() / 1000,
+        });
+        setRecentModels((prev) => mergeRecentLists(prev, nextLocal));
+        void refreshCatalogMeta();
+      } catch (e) {
+        if (e instanceof DOMException && e.name === 'AbortError') {
+          return;
+        }
+        setError(e instanceof Error ? e.message : String(e));
+      } finally {
+        if (abortRef.current === controller) {
+          abortRef.current = null;
+          setLoading(false);
+          setLoadingTarget(null);
+        }
+      }
+    },
+    [refreshCatalogMeta]
+  );
+
+  // Sync active model + What-If parameters to URL search params
+  useEffect(() => {
+    syncUrlParams(ir?.model.id ?? null, activeRevision, whatIf);
+  }, [ir, activeRevision, whatIf, syncUrlParams]);
+
+  // Initial catalog fetch: ONLY auto-trace if URL ?model= or CLI initial_model was explicitly given!
   useEffect(() => {
     (async () => {
       try {
-        const res = await fetch('/api/presets');
-        if (!res.ok) throw new Error('Failed to reach hf-explorer backend');
-        const data: { initial_model: string | null; presets: PresetSummary[] } = await res.json();
-        setPresets(data.presets);
-        const firstTarget =
-          data.initial_model ||
-          data.presets.find((p) => p.id === 'qwen4-35b-a3b')?.id ||
-          data.presets[0]?.id;
-        if (firstTarget) {
-          await loadModel(firstTarget, Boolean(data.initial_model));
+        const data = await refreshCatalogMeta();
+        if (!data) throw new Error('Failed to reach hf-explorer backend');
+        const presetIds = new Set(data.presets.map((p) => p.id));
+        const explicitTarget = initialUrl.model || data.initial_model;
+        if (explicitTarget) {
+          const isPreset = presetIds.has(explicitTarget);
+          await loadModel(explicitTarget, !isPreset, initialUrl.revision);
         }
       } catch (e) {
         setError(e instanceof Error ? e.message : String(e));
       }
     })();
-  }, [loadModel]);
+  }, [initialUrl.model, initialUrl.revision, loadModel, refreshCatalogMeta]);
+
+  // Global Cmd/Ctrl+K shortcut to open Model Picker or focus Launchpad search
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        if (ir) {
+          setPickerOpen((prev) => !prev);
+        } else {
+          const input = document.querySelector<HTMLInputElement>('[data-testid="model-omni-input"]');
+          input?.focus();
+          input?.select();
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [ir]);
+
+  const handleGoHome = useCallback(() => {
+    cancelLoading();
+    setIr(null);
+    setSelectedNodeId(null);
+    setSelectedEdge(null);
+    setError(null);
+    setPickerOpen(false);
+  }, [cancelLoading]);
 
   // Draggable vertical splitter for Right Inspector
   useEffect(() => {
@@ -377,6 +579,7 @@ export const App: React.FC = () => {
         onOpenInspectorTab={handleOpenInspectorTab}
         onToggleInspectorOpen={handleToggleInspectorOpen}
         onOpenPicker={() => setPickerOpen(true)}
+        onGoHome={handleGoHome}
       />
 
       {error && (
@@ -512,29 +715,17 @@ export const App: React.FC = () => {
             )}
           </>
         ) : (
-          <div className="flex-1 flex flex-col items-center justify-center gap-3 text-[var(--ink-secondary)]">
-            <div className="font-display text-lg font-semibold text-[var(--ink-primary)]">
-              {loading
-                ? 'Tracing Hugging Face model on meta device…'
-                : 'Select a Hugging Face model to inspect'}
-            </div>
-            <p className="text-xs text-[var(--ink-muted)]">
-              Zero weight downloads — verified shapes, packed dtypes, FLOPs/Byte, and multi-file
-              code sync.
-            </p>
-            {!loading && (
-              <button
-                type="button"
-                onClick={() => setPickerOpen(true)}
-                className="mt-1 px-4 py-2 rounded-lg bg-[var(--accent)] text-[var(--accent-fg)] text-sm font-medium hover:opacity-90 transition-opacity"
-              >
-                Open Model Picker
-              </button>
-            )}
-          </div>
+          <ModelCatalog
+            mode="launchpad"
+            presets={presets}
+            recent={recentModels}
+            transformersVersion={transformersVersion}
+            currentModelId={null}
+            onSelectModel={loadModel}
+          />
         )}
 
-        {/* Blocking Loading Spinner Modal (disables canvas/interactions while tracing & verifying) */}
+        {/* Cancellable Loading Spinner Modal (disables canvas/interactions while tracing & verifying) */}
         {loading && (
           <div
             data-testid="loading-overlay"
@@ -553,6 +744,14 @@ export const App: React.FC = () => {
                   IR invariants.
                 </p>
               </div>
+              <button
+                type="button"
+                onClick={cancelLoading}
+                data-testid="cancel-trace-btn"
+                className="mt-1 px-3 py-1 rounded-md border border-[var(--border-strong)] bg-[var(--bg-chrome)] hover:bg-[var(--bg-hover)] text-xs font-medium text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] transition-colors"
+              >
+                Cancel
+              </button>
             </div>
           </div>
         )}
@@ -561,6 +760,8 @@ export const App: React.FC = () => {
       <ModelPicker
         open={pickerOpen}
         presets={presets}
+        recent={recentModels}
+        transformersVersion={transformersVersion}
         currentModelId={ir?.model.id ?? null}
         onClose={() => setPickerOpen(false)}
         onSelectModel={loadModel}

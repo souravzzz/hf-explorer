@@ -36,6 +36,7 @@ interface WhatIfBarProps {
   onOpenInspectorTab: (tab: InspectorTab) => void;
   onToggleInspectorOpen: () => void;
   onOpenPicker: () => void;
+  onGoHome?: () => void;
 }
 
 const OVERLAY_OPTIONS: { id: OverlayMode; label: string }[] = [
@@ -213,6 +214,7 @@ export const WhatIfBar: React.FC<WhatIfBarProps> = ({
   onOpenInspectorTab,
   onToggleInspectorOpen,
   onOpenPicker,
+  onGoHome,
 }) => {
   const totals = ir && !inspectorOpen ? evalModelTotals(ir, whatIf) : null;
 
@@ -236,38 +238,55 @@ export const WhatIfBar: React.FC<WhatIfBarProps> = ({
     <header className="h-12 px-3 border-b border-[var(--border-hairline)] bg-[var(--bg-chrome)] flex items-center justify-between gap-2 shrink-0 select-none">
       {/* Left: Brand + Model Picker Trigger */}
       <div className="flex items-center gap-2 min-w-0">
-        <div className="flex items-center gap-1.5 pr-2 border-r border-[var(--border-hairline)] shrink-0">
+        <button
+          type="button"
+          onClick={ir && onGoHome ? onGoHome : undefined}
+          className={`flex items-center gap-1.5 pr-2 border-r border-[var(--border-hairline)] shrink-0 ${
+            ir && onGoHome ? 'hover:opacity-80 cursor-pointer' : 'cursor-default'
+          }`}
+          title={ir ? 'Back to Architecture Catalog (Launchpad)' : 'hf-explorer'}
+        >
           <div className="w-6 h-6 rounded-md bg-[var(--accent)] text-[var(--accent-fg)] flex items-center justify-center font-display text-xs font-bold tracking-tight">
             X
           </div>
           <span className="font-display font-semibold text-sm tracking-tight text-[var(--ink-primary)] hidden sm:inline">
             hf-explorer
           </span>
-        </div>
-
-        <button
-          type="button"
-          onClick={onOpenPicker}
-          data-testid="model-picker-btn"
-          className="flex items-center gap-2 px-2.5 py-1 rounded-md bg-[var(--bg-surface)] border border-[var(--border-strong)] hover:border-[var(--ink-primary)] text-left transition-colors min-w-0 max-w-[270px]"
-          title="Switch Hugging Face model (Hub repo, local path, or preset)"
-        >
-          <span className="truncate font-display font-semibold text-[13px] text-[var(--ink-primary)]">
-            {loading ? 'Tracing model…' : ir ? ir.model.display_name : 'Select model'}
-          </span>
-          {ir && !loading && (
-            <span className="font-mono-code text-[10.5px] px-1.5 py-0.5 rounded bg-[var(--bg-subtle)] text-[var(--ink-secondary)] shrink-0">
-              {formatCount(ir.model.total_params)}
-              {ir.model.active_params < ir.model.total_params * 0.9
-                ? ` · ${formatCount(ir.model.active_params)} act`
-                : ''}
-            </span>
-          )}
-          <ChevronDown className="w-3.5 h-3.5 text-[var(--ink-muted)] shrink-0" />
         </button>
+
+        {ir ? (
+          <button
+            type="button"
+            onClick={onOpenPicker}
+            data-testid="model-picker-btn"
+            className="flex items-center gap-2 px-2.5 py-1 rounded-md bg-[var(--bg-surface)] border border-[var(--border-strong)] hover:border-[var(--ink-primary)] text-left transition-colors min-w-0 max-w-[300px]"
+            title="Switch or import Hugging Face model (⌘K / Ctrl+K)"
+          >
+            <span className="truncate font-display font-semibold text-[13px] text-[var(--ink-primary)]">
+              {loading ? 'Tracing model…' : ir.model.display_name}
+            </span>
+            {!loading && (
+              <span className="font-mono-code text-[10.5px] px-1.5 py-0.5 rounded bg-[var(--bg-subtle)] text-[var(--ink-secondary)] shrink-0">
+                {formatCount(ir.model.total_params)}
+                {ir.model.active_params < ir.model.total_params * 0.9
+                  ? ` · ${formatCount(ir.model.active_params)} act`
+                  : ''}
+              </span>
+            )}
+            <kbd className="hidden lg:inline-block font-mono-code text-[10px] px-1 py-[1px] rounded border border-[var(--border-hairline)] bg-[var(--bg-chrome)] text-[var(--ink-muted)] shrink-0">
+              ⌘K
+            </kbd>
+            <ChevronDown className="w-3.5 h-3.5 text-[var(--ink-muted)] shrink-0" />
+          </button>
+        ) : (
+          <span className="text-xs text-[var(--ink-muted)] truncate">
+            Verified semantic X-Ray, GEMM geometry, and HW-independent FLOPs/Byte for Hugging Face models
+          </span>
+        )}
       </div>
 
-      {/* Center: Execution Phase + Buffered B / S / KV Sweep Controls */}
+      {/* Center: Execution Phase + Buffered B / S / KV Sweep Controls (only when a model is loaded) */}
+      {ir && (
       <div className="flex items-center gap-2">
         <div
           className="inline-flex rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-0.5"
@@ -356,8 +375,10 @@ export const WhatIfBar: React.FC<WhatIfBarProps> = ({
           </button>
         )}
       </div>
+      )}
 
-      {/* Right: Overlay + Raw Ops + Inspector Pane Controls */}
+      {/* Right: Overlay + Raw Ops + Inspector Pane Controls (only when a model is loaded) */}
+      {ir && (
       <div className="flex items-center gap-1.5 shrink-0">
         <div className="flex items-center gap-1 bg-[var(--bg-surface)] border border-[var(--border-hairline)] rounded-md px-2 py-1">
           <Sparkles className="w-3.5 h-3.5 text-[var(--ink-muted)]" />
@@ -433,6 +454,7 @@ export const WhatIfBar: React.FC<WhatIfBarProps> = ({
           )
         )}
       </div>
+      )}
     </header>
   );
 };

@@ -390,17 +390,17 @@ def _classify_module(
             badges.append("+ Engram")
         return label, subtitle, badges, "structure", "box", None, False, False
 
-    # 8. Hyper-connection / Mixer / Residual Gate
-    if "mixer" in cls_low or "hyper" in cls_low:
-        return label, subtitle, ["Streams"], "structure", "box", None, False, False
-    if "residual" in cls_low or "gatedresidual" in cls_low:
-        return label, subtitle, ["Gate"], "residual", "box", None, False, False
-
-    # 9. SSM / Linear Attention / DeltaNet
+    # 8. SSM / Linear Attention / DeltaNet (must precede generic `mixer` check for Mamba2Mixer!)
     if any(k in cls_low for k in ("deltanet", "mamba", "ssm", "recurrent", "linearattn")):
         family = "ssm"
         badges.append("DeltaNet" if "delta" in cls_low else "SSM")
         return label, subtitle, badges, family, "box", "ssm", False, False
+
+    # 9. Hyper-connection / Mixer / Residual Gate
+    if "mixer" in cls_low or "hyper" in cls_low:
+        return label, subtitle, ["Streams"], "structure", "box", None, False, False
+    if "residual" in cls_low or "gatedresidual" in cls_low:
+        return label, subtitle, ["Gate"], "residual", "box", None, False, False
 
     # 10. Attention & Indexer
     if "indexer" in cls_low:
@@ -408,11 +408,13 @@ def _classify_module(
 
     if "attention" in cls_low or leaf_low in ("self_attn", "attn", "cross_attn"):
         family = "attention"
-        heads = getattr(text_cfg, "num_attention_heads", None) or getattr(text_cfg, "n_head", None) or getattr(text_cfg, "num_heads", None)
-        kv_heads = getattr(text_cfg, "num_key_value_heads", None)
-        head_dim = getattr(text_cfg, "head_dim", None) or getattr(text_cfg, "d_kv", None)
+        from .metrics import _safe_cfg_attr
+
+        heads = _safe_cfg_attr(text_cfg, "num_attention_heads", mod) or _safe_cfg_attr(text_cfg, "n_head", mod) or _safe_cfg_attr(text_cfg, "num_heads", mod)
+        kv_heads = _safe_cfg_attr(text_cfg, "num_key_value_heads", mod)
+        head_dim = _safe_cfg_attr(text_cfg, "head_dim", mod) or _safe_cfg_attr(text_cfg, "d_kv", mod)
         if head_dim is None and heads:
-            h = getattr(text_cfg, "hidden_size", None) or getattr(text_cfg, "n_embd", None) or getattr(text_cfg, "d_model", None)
+            h = _safe_cfg_attr(text_cfg, "hidden_size", mod) or _safe_cfg_attr(text_cfg, "n_embd", mod) or _safe_cfg_attr(text_cfg, "d_model", mod)
             if h:
                 head_dim = int(h) // int(heads)
 
@@ -421,13 +423,13 @@ def _classify_module(
             label = "CrossAttention"
             glyph = "cross"
             badges.append("Cross")
-        elif getattr(text_cfg, "kv_lora_rank", None):
+        elif _safe_cfg_attr(text_cfg, "kv_lora_rank", mod):
             glyph = "mla"
-            badges.append(f"MLA r={text_cfg.kv_lora_rank}")
+            badges.append(f"MLA r={_safe_cfg_attr(text_cfg, 'kv_lora_rank', mod)}")
             if heads:
                 badges.append(f"{heads}H")
-            d_qk = int(getattr(text_cfg, "qk_nope_head_dim", 0) or 0) + int(getattr(text_cfg, "qk_rope_head_dim", 0) or 0)
-            d_v = getattr(text_cfg, "v_head_dim", None)
+            d_qk = int(_safe_cfg_attr(text_cfg, "qk_nope_head_dim", mod) or 0) + int(_safe_cfg_attr(text_cfg, "qk_rope_head_dim", mod) or 0)
+            d_v = _safe_cfg_attr(text_cfg, "v_head_dim", mod)
             if d_qk and d_v:
                 subtitle = f"qk {d_qk} · v {d_v}"
         elif heads and kv_heads and int(kv_heads) < int(heads):
@@ -442,7 +444,7 @@ def _classify_module(
 
         sw = getattr(mod, "sliding_window", None)
         if sw is None and getattr(mod, "layer_type", None) == "sliding_attention":
-            sw = getattr(text_cfg, "sliding_window", None)
+            sw = _safe_cfg_attr(text_cfg, "sliding_window", mod)
         if sw:
             badges.append(f"Win {sw}")
         if getattr(mod, "layer_type", None) == "full_attention" and "ergo" in raw_cls_low:
@@ -586,7 +588,7 @@ def _fold_periodic_sequence(
 
     def best_run_at(pos: int) -> tuple[int, int]:
         best_p, best_cnt, best_cov = 0, 1, 1
-        for p in range(1, min(7, (n - pos) // 2 + 1)):
+        for p in range(1, min(13, (n - pos) // 2 + 1)):
             pattern = sigs[pos : pos + p]
             cnt = 1
             while pos + (cnt + 1) * p <= n and sigs[pos + cnt * p : pos + (cnt + 1) * p] == pattern:
@@ -1103,70 +1105,73 @@ def lift_trace_to_ir(
 
     # 3b. Leaf-first parameter delegation: move container parameters down to the deepest
     # unambiguous visible compute op that consumes them (e.g. Experts -> GroupedMM,
-    # Router -> Linear, RMSNorm -> rms_norm/mul, DeltaNet -> add/exp). Containers aggregate.
-    for mod_id, mod_ev in mod_events_by_id.items():
-        mod_node = nodes_by_id.get(mod_id)
-        if mod_node is None or not mod_node.parameters or not mod_node.children:
-            continue
-        consumers_by_pname: dict[str, list[str]] = defaultdict(list)
-        for cid in mod_node.children:
-            cn = nodes_by_id.get(cid)
-            if cn is None or cn.kind != "op" or cn.is_plumbing:
+    # Router -> Linear, RMSNorm -> rms_norm/mul, DeltaNet/Mamba -> add/exp). Containers aggregate.
+    def _delegate_container_params() -> None:
+        for mod_id, mod_ev in mod_events_by_id.items():
+            mod_node = nodes_by_id.get(mod_id)
+            if mod_node is None or not mod_node.parameters or not mod_node.children:
                 continue
-            op_ev = op_events_by_id.get(cid)
-            if op_ev is None or not op_ev.param_inputs:
+            consumers_by_pname: dict[str, list[str]] = defaultdict(list)
+            for cid in mod_node.children:
+                cn = nodes_by_id.get(cid)
+                if cn is None or cn.kind != "op" or cn.is_plumbing:
+                    continue
+                op_ev = op_events_by_id.get(cid)
+                if op_ev is None or not op_ev.param_inputs:
+                    continue
+                for pname in {pin.name for pin in op_ev.param_inputs}:
+                    consumers_by_pname[pname].append(cid)
+
+            remaining_params = []
+            delegated_ops: set[str] = set()
+            for pinfo in mod_node.parameters:
+                consumers = consumers_by_pname.get(pinfo.name, [])
+                if len(consumers) == 1:
+                    target_op = nodes_by_id[consumers[0]]
+                    target_op.parameters.append(pinfo)
+                    delegated_ops.add(consumers[0])
+                else:
+                    remaining_params.append(pinfo)
+
+            if not delegated_ops:
                 continue
-            for pname in {pin.name for pin in op_ev.param_inputs}:
-                consumers_by_pname[pname].append(cid)
 
-        remaining_params = []
-        delegated_ops: set[str] = set()
-        for pinfo in mod_node.parameters:
-            consumers = consumers_by_pname.get(pinfo.name, [])
-            if len(consumers) == 1:
-                target_op = nodes_by_id[consumers[0]]
-                target_op.parameters.append(pinfo)
-                delegated_ops.add(consumers[0])
-            else:
-                remaining_params.append(pinfo)
+            mod_node.parameters = remaining_params
+            mod_fam, mod_is_moe, mod_is_cross = mod_meta_by_id[mod_id]
+            mod_leaf = (mod_node.module_path or mod_node.label).split(".")[-1]
+            for op_id in delegated_ops:
+                op_node = nodes_by_id[op_id]
+                op_node.metrics = apply_op_parameters_metrics(
+                    op_node.metrics,
+                    op_node.op_name or "",
+                    op_node.parameters,
+                    config,
+                    is_moe_experts=mod_is_moe,
+                    parent_leaf=mod_leaf,
+                )
+                if (op_node.op_name or "").lower() in ("grouped_mm", "_grouped_mm") and op_node.parameters:
+                    p_leaf = max(op_node.parameters, key=lambda x: x.num_params).name.split(".")[-1]
+                    op_node.label = f"GroupedMM ({p_leaf})"
+                    if op_node.metrics.gemm_shapes:
+                        g = op_node.metrics.gemm_shapes[0]
+                        op_node.subtitle = f"K={g.k} → N={g.n}"
 
-        if not delegated_ops:
-            continue
-
-        mod_node.parameters = remaining_params
-        mod_fam, mod_is_moe, mod_is_cross = mod_meta_by_id[mod_id]
-        mod_leaf = (mod_node.module_path or mod_node.label).split(".")[-1]
-        for op_id in delegated_ops:
-            op_node = nodes_by_id[op_id]
-            op_node.metrics = apply_op_parameters_metrics(
-                op_node.metrics,
-                op_node.op_name or "",
-                op_node.parameters,
+            mod_node.metrics = estimate_leaf_metrics(
+                mod_ev.module,
+                mod_node.parameters,
                 config,
+                mod_fam,
                 is_moe_experts=mod_is_moe,
-                parent_leaf=mod_leaf,
+                task_archetype=task_archetype,
+                outputs=mod_node.outputs,
+                trace_batch=batch_size,
+                trace_seq=seq_len,
+                act_dtype=act_dtype,
+                is_cross_attention=mod_is_cross,
+                module_path=mod_ev.module_path,
             )
-            if (op_node.op_name or "").lower() in ("grouped_mm", "_grouped_mm") and op_node.parameters:
-                p_leaf = max(op_node.parameters, key=lambda x: x.num_params).name.split(".")[-1]
-                op_node.label = f"GroupedMM ({p_leaf})"
-                if op_node.metrics.gemm_shapes:
-                    g = op_node.metrics.gemm_shapes[0]
-                    op_node.subtitle = f"K={g.k} → N={g.n}"
 
-        mod_node.metrics = estimate_leaf_metrics(
-            mod_ev.module,
-            mod_node.parameters,
-            config,
-            mod_fam,
-            is_moe_experts=mod_is_moe,
-            task_archetype=task_archetype,
-            outputs=mod_node.outputs,
-            trace_batch=batch_size,
-            trace_seq=seq_len,
-            act_dtype=act_dtype,
-            is_cross_attention=mod_is_cross,
-            module_path=mod_ev.module_path,
-        )
+    _delegate_container_params()
 
     # 4. Create Output I/O node(s)
     primary_out_names = ("logits", "last_hidden_state", "pooler_output", "prediction_logits")
@@ -1826,6 +1831,10 @@ def lift_trace_to_ir(
         r_dst = resolve_node_id(dst_mod)
         if r_src and r_dst and r_src != r_dst:
             add_edge(r_src, r_dst, None, kind="tied_weight", label="tied")
+
+    # Re-run container param delegation after dead-end pruning (e.g. Mamba2/Nemotron-H `A_log`
+    # when one branch of `exp(A_log)` is pruned as unused under `use_cache=False`).
+    _delegate_container_params()
 
     # 8. Bottom-up HW-independent metric aggregation (zero double-counting!)
     def aggregate_metrics(nid: str) -> NodeMetrics:

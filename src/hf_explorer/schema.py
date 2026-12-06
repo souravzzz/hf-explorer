@@ -315,12 +315,23 @@ class ModelIR(BaseModel):
         return GraphIndex(self.nodes)
 
 
+PresetCategory = Literal["dense", "moe", "hybrid_ssm", "encoder_vision"]
+
+
 class PresetSummary(BaseModel):
     id: str
     display_name: str
     family: str
     archetype: str
+    category: PresetCategory = "dense"
     description: str
     approx_params: str
+    total_params_label: str = ""
+    active_params_label: str | None = None
+    precision: str = "BF16"
+    attention_kind: str = ""
+    routing_summary: str = "Dense"
     highlights: list[str] = Field(default_factory=list)
+    tags: list[str] = Field(default_factory=list)
     hub_repo: str | None = None
+    cached: bool = False

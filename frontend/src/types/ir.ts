@@ -245,15 +245,44 @@ export interface ModelIR {
   validation: ValidationReport;
 }
 
+export type PresetCategory = 'dense' | 'moe' | 'hybrid_ssm' | 'encoder_vision';
+
 export interface PresetSummary {
   id: string;
   display_name: string;
   family: string;
   archetype: string;
+  category: PresetCategory;
   description: string;
   approx_params: string;
+  total_params_label: string;
+  active_params_label?: string | null;
+  precision: string;
+  attention_kind: string;
+  routing_summary: string;
   highlights: string[];
+  tags: string[];
   hub_repo?: string | null;
+  cached: boolean;
+}
+
+export interface RecentModelSummary {
+  target: string;
+  revision: string;
+  display_name: string;
+  source_kind: 'preset' | 'hub' | 'local' | string;
+  total_params: number;
+  active_params: number;
+  weight_dtype_summary: string;
+  fetch_safetensors_meta: boolean;
+  updated_at: number;
+}
+
+export interface PresetsResponse {
+  initial_model: string | null;
+  transformers_version: string;
+  presets: PresetSummary[];
+  recent: RecentModelSummary[];
 }
 
 export interface HubSearchHit {
