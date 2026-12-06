@@ -70,7 +70,7 @@ export const ModelPicker: React.FC<ModelPickerProps> = ({
       onClick={onClose}
     >
       <div
-        className="w-full max-w-3xl bg-white rounded-xl border border-[var(--border-strong)] shadow-2xl overflow-hidden flex flex-col max-h-[82vh]"
+        className="w-full max-w-3xl bg-[var(--bg-surface)] rounded-xl border border-[var(--border-strong)] shadow-2xl overflow-hidden flex flex-col max-h-[82vh]"
         onClick={(e) => e.stopPropagation()}
         data-testid="model-picker-modal"
       >
@@ -105,13 +105,13 @@ export const ModelPicker: React.FC<ModelPickerProps> = ({
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
                 placeholder="Enter HF repo_id (e.g. Qwen/Qwen3-30B-A3B), local path, or search Hub…"
-                className="w-full pl-9 pr-3 py-2 text-sm bg-white border border-[var(--border-strong)] rounded-lg focus:outline-none focus:border-[#2563eb] font-mono-code"
+                className="w-full pl-9 pr-3 py-2 text-sm bg-[var(--bg-surface)] text-[var(--ink-primary)] border border-[var(--border-strong)] rounded-lg focus:outline-none focus:border-[var(--accent-blue)] font-mono-code"
               />
             </div>
             <button
               type="submit"
               disabled={!query.trim()}
-              className="px-4 py-2 rounded-lg bg-[#111827] text-white text-sm font-medium hover:bg-[#1f2937] disabled:opacity-40 transition-colors"
+              className="px-4 py-2 rounded-lg bg-[var(--accent)] text-[var(--accent-fg)] text-sm font-medium hover:opacity-90 disabled:opacity-40 transition-opacity"
             >
               Trace
             </button>
@@ -151,7 +151,7 @@ export const ModelPicker: React.FC<ModelPickerProps> = ({
                       onSelectModel(hit.id, fetchSafetensors);
                       onClose();
                     }}
-                    className="w-full px-3 py-2 bg-white hover:bg-[var(--bg-subtle)] flex items-center justify-between text-left transition-colors"
+                    className="w-full px-3 py-2 bg-[var(--bg-surface)] hover:bg-[var(--bg-subtle)] flex items-center justify-between text-left transition-colors"
                   >
                     <span className="font-mono-code text-xs font-medium text-[var(--ink-primary)]">
                       {hit.id}
@@ -189,8 +189,8 @@ export const ModelPicker: React.FC<ModelPickerProps> = ({
                     }}
                     className={`p-3 rounded-lg border text-left transition-all ${
                       active
-                        ? 'border-[#d97706] bg-[#fffbeb]'
-                        : 'border-[var(--border-hairline)] bg-white hover:border-[var(--border-strong)] hover:bg-[var(--bg-chrome)]'
+                        ? 'border-[var(--lit-stroke)] bg-[var(--accent-amber-soft)]'
+                        : 'border-[var(--border-hairline)] bg-[var(--bg-surface)] hover:border-[var(--border-strong)] hover:bg-[var(--bg-chrome)]'
                     }`}
                   >
                     <div className="flex items-start justify-between gap-2">
@@ -208,7 +208,7 @@ export const ModelPicker: React.FC<ModelPickerProps> = ({
                       {p.highlights.map((h) => (
                         <span
                           key={h}
-                          className="text-[10.5px] font-mono-code px-1.5 py-0.5 rounded bg-[#f1f5f9] text-[#334155]"
+                          className="text-[10.5px] font-mono-code px-1.5 py-0.5 rounded bg-[var(--bg-subtle)] text-[var(--ink-secondary)]"
                         >
                           {h}
                         </span>

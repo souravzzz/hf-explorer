@@ -1,4 +1,4 @@
-import type { GraphNode, ModelIR, TensorSpec, WhatIfState } from '../types/ir';
+import type { GraphNode, ModelIR, SemanticFamily, TensorSpec, WhatIfState } from '../types/ir';
 
 export interface EvaluatedNodeCost {
   totalParams: number;
@@ -347,4 +347,264 @@ export function exportPerfTableCsv(ir: ModelIR, whatIf: WhatIfState): string {
     );
   }
   return rows.join('\n');
+}
+
+/**
+ * Evaluate a symbolic GEMM M expression (e.g. "B*S", "B*S*8", "B*S_dec", "16")
+ * into a concrete integer under the current Prefill / Decode What-If state.
+ */
+export function evalGemmM(mExpr: string, whatIf: WhatIfState): number | null {
+  const s = (mExpr || '').trim();
+  if (!s) return null;
+  const B = Math.max(1, whatIf.batchSize);
+  const S = whatIf.execMode === 'decode' ? 1 : Math.max(1, whatIf.seqLen);
+  const Sdec = whatIf.execMode === 'decode' ? 1 : Math.max(1, Math.round(S / 2));
+
+  if (/^\d+$/.test(s)) return parseInt(s, 10);
+  if (s === 'B') return B;
+  if (s === 'S') return S;
+  if (s === 'S_dec') return Sdec;
+  if (s === 'B*S' || s === 'B·S') return B * S;
+  if (s === 'B*S_dec' || s === 'B·S_dec') return B * Sdec;
+  const bsMul = s.match(/^B[*·]S[*·](\d+)$/);
+  if (bsMul) return B * S * parseInt(bsMul[1], 10);
+  const bMul = s.match(/^B[*·](\d+)$/);
+  if (bMul) return B * parseInt(bMul[1], 10);
+  const sMul = s.match(/^S[*·](\d+)$/);
+  if (sMul) return S * parseInt(sMul[1], 10);
+  return null;
+}
+
+/**
+ * Compute the cumulative repeat_count multiplier of all strict ancestors of `nodeId`.
+ * A child inside `DecoderLayer ×36` has ancestorRepeatMultiplier = 36, meaning
+ * `evalNodeCost(child)` is per-instance (1 layer) and `cost * 36` is its total model impact.
+ */
+export function getAncestorRepeatMultiplier(
+  nodesById: Map<string, GraphNode>,
+  nodeId: string
+): number {
+  let mult = 1;
+  let cur = nodesById.get(nodeId);
+  const seen = new Set<string>();
+  while (cur?.parent_id && !seen.has(cur.parent_id)) {
+    seen.add(cur.parent_id);
+    const parent = nodesById.get(cur.parent_id);
+    if (!parent) break;
+    mult *= Math.max(1, parent.repeat_count);
+    cur = parent;
+  }
+  return mult;
+}
+
+export interface FamilyCostEntry {
+  family: SemanticFamily;
+  label: string;
+  flops: number;
+  weightReadBytes: number;
+  kvAndStateBytes: number;
+  totalMemoryBytes: number;
+  totalParams: number;
+  activeParams: number;
+}
+
+const FAMILY_LABELS: Record<SemanticFamily, string> = {
+  attention: 'Attention',
+  ssm: 'SSM / Linear Attn',
+  moe: 'MoE Experts',
+  ffn: 'FFN / MLP',
+  embedding: 'Embedding',
+  output: 'LM Head / Output',
+  linear: 'Linear',
+  norm: 'Normalization',
+  activation: 'Activation',
+  residual: 'Residual',
+  structure: 'Structure',
+  param: 'Parameter',
+  op: 'Primitive Op',
+};
+
+export function getFamilyLabel(family: SemanticFamily): string {
+  return FAMILY_LABELS[family] || family;
+}
+
+/**
+ * Partition total model step cost cleanly by semantic family without double-counting.
+ * Recurses through `structure` and `repeat` wrapper containers while carrying `repeat_count`.
+ */
+export function evalModelFamilyBreakdown(ir: ModelIR, whatIf: WhatIfState): FamilyCostEntry[] {
+  const nodesById = new Map(ir.nodes.map((n) => [n.id, n]));
+  const childrenByParent = new Map<string | null, GraphNode[]>();
+  for (const n of ir.nodes) {
+    const pid = n.parent_id ?? null;
+    const list = childrenByParent.get(pid) || [];
+    list.push(n);
+    childrenByParent.set(pid, list);
+  }
+
+  const acc = new Map<SemanticFamily, FamilyCostEntry>();
+  const addTo = (fam: SemanticFamily, cost: EvaluatedNodeCost, mult: number) => {
+    const cur = acc.get(fam) || {
+      family: fam,
+      label: getFamilyLabel(fam),
+      flops: 0,
+      weightReadBytes: 0,
+      kvAndStateBytes: 0,
+      totalMemoryBytes: 0,
+      totalParams: 0,
+      activeParams: 0,
+    };
+    cur.flops += cost.flops * mult;
+    cur.weightReadBytes += cost.weightReadBytes * mult;
+    cur.kvAndStateBytes += (cost.kvBytes + cost.stateBytes) * mult;
+    cur.totalMemoryBytes += cost.totalMemoryBytes * mult;
+    cur.totalParams += cost.totalParams * mult;
+    cur.activeParams += cost.activeParams * mult;
+    acc.set(fam, cur);
+  };
+
+  const walk = (node: GraphNode, inheritedMult: number) => {
+    if (node.kind === 'io' || node.kind === 'param' || node.is_plumbing) return;
+    const kids = (childrenByParent.get(node.id) || []).filter(
+      (c) => c.kind !== 'io' && c.kind !== 'param' && !c.is_plumbing
+    );
+    const shouldDescend =
+      kids.length > 0 && (node.kind === 'repeat' || node.family === 'structure');
+    if (shouldDescend) {
+      const nextMult = inheritedMult * Math.max(1, node.repeat_count);
+      for (const k of kids) walk(k, nextMult);
+      return;
+    }
+    // `node.metrics` already includes `node.repeat_count`, so multiply only by `inheritedMult`.
+    const cost = evalNodeCost(node, whatIf);
+    if (cost.flops > 0 || cost.totalMemoryBytes > 0 || cost.totalParams > 0) {
+      addTo(node.family, cost, inheritedMult);
+    }
+  };
+
+  for (const root of childrenByParent.get(null) || []) {
+    walk(root, 1);
+  }
+
+  // Fallback if a root container had no semantic children
+  if (acc.size === 0) {
+    for (const root of childrenByParent.get(null) || []) {
+      if (root.kind === 'io' || root.kind === 'param') continue;
+      const c = evalNodeCost(root, whatIf);
+      if (c.flops > 0 || c.totalMemoryBytes > 0 || c.totalParams > 0) {
+        addTo(root.family, c, 1);
+      }
+    }
+  }
+
+  void nodesById;
+  return [...acc.values()].sort((a, b) => b.flops - a.flops || b.totalMemoryBytes - a.totalMemoryBytes);
+}
+
+export interface BottleneckEntry {
+  node: GraphNode;
+  multiplier: number; // effective model-wide count (inherited repeat_count * node.repeat_count)
+  singleCost: EvaluatedNodeCost;
+  aggregateFlops: number;
+  aggregateMemoryBytes: number;
+  aggregateParams: number;
+  arithmeticIntensity: number;
+}
+
+/**
+ * Find the highest-cost semantic blocks across the model (aggregating repeated layers
+ * cleanly via ancestor repeat_count so a block inside `×36` reflects its real model impact).
+ */
+export function evalTopBottlenecks(
+  ir: ModelIR,
+  whatIf: WhatIfState,
+  sortBy: 'flops' | 'bytes' | 'params',
+  limit = 6
+): BottleneckEntry[] {
+  const childrenByParent = new Map<string | null, GraphNode[]>();
+  for (const n of ir.nodes) {
+    const pid = n.parent_id ?? null;
+    const list = childrenByParent.get(pid) || [];
+    list.push(n);
+    childrenByParent.set(pid, list);
+  }
+
+  const candidates: BottleneckEntry[] = [];
+
+  const walk = (node: GraphNode, inheritedMult: number) => {
+    if (node.kind === 'io' || node.kind === 'param' || node.is_plumbing) return;
+    const kids = (childrenByParent.get(node.id) || []).filter(
+      (c) => c.kind !== 'io' && c.kind !== 'param' && !c.is_plumbing
+    );
+    const shouldDescend =
+      kids.length > 0 && (node.kind === 'repeat' || node.family === 'structure');
+    if (shouldDescend) {
+      const nextMult = inheritedMult * Math.max(1, node.repeat_count);
+      for (const k of kids) walk(k, nextMult);
+      return;
+    }
+    const cost = evalNodeCost(node, whatIf);
+    const aggFlops = cost.flops * inheritedMult;
+    const aggBytes = cost.totalMemoryBytes * inheritedMult;
+    const aggParams = cost.totalParams * inheritedMult;
+    if (aggFlops <= 0 && aggBytes <= 0 && aggParams <= 0) return;
+
+    candidates.push({
+      node,
+      multiplier: inheritedMult * Math.max(1, node.repeat_count),
+      singleCost: cost,
+      aggregateFlops: aggFlops,
+      aggregateMemoryBytes: aggBytes,
+      aggregateParams: aggParams,
+      arithmeticIntensity: cost.arithmeticIntensity,
+    });
+  };
+
+  for (const root of childrenByParent.get(null) || []) {
+    walk(root, 1);
+  }
+
+  candidates.sort((a, b) => {
+    if (sortBy === 'bytes') return b.aggregateMemoryBytes - a.aggregateMemoryBytes;
+    if (sortBy === 'params') return b.aggregateParams - a.aggregateParams;
+    return b.aggregateFlops - a.aggregateFlops;
+  });
+
+  return candidates.slice(0, limit);
+}
+
+export function formatPct(part: number, total: number): string {
+  if (!total || total <= 0 || !part || part <= 0) return '0%';
+  const pct = (part / total) * 100;
+  if (pct >= 99.95) return '100%';
+  if (pct >= 10) return `${pct.toFixed(0)}%`;
+  if (pct >= 1) return `${pct.toFixed(1)}%`;
+  if (pct >= 0.1) return `${pct.toFixed(1)}%`;
+  return '<0.1%';
+}
+
+export function formatArithmeticIntensity(ai: number): string {
+  if (!ai || ai <= 0) return '—';
+  if (ai < 10) return `${ai.toFixed(2)} F/B`;
+  if (ai < 100) return `${ai.toFixed(1)} F/B`;
+  return `${Math.round(ai).toLocaleString()} F/B`;
+}
+
+/**
+ * Pure HW-independent log-scale position (0..100%) across [0.5, 2000] FLOPs/Byte
+ * plus a qualitative regime descriptor (never fabricates GPU TFLOPs).
+ */
+export function describeArithmeticIntensity(ai: number): {
+  pct: number;
+  regime: string;
+  tone: 'bw' | 'mid' | 'compute';
+} {
+  if (!ai || ai <= 0) return { pct: 0, regime: 'No compute', tone: 'bw' };
+  const lo = Math.log10(0.5);
+  const hi = Math.log10(2000);
+  const clamped = Math.max(0.5, Math.min(2000, ai));
+  const pct = ((Math.log10(clamped) - lo) / (hi - lo)) * 100;
+  if (ai < 16) return { pct, regime: 'Bandwidth-heavy', tone: 'bw' };
+  if (ai < 128) return { pct, regime: 'Balanced / Transition', tone: 'mid' };
+  return { pct, regime: 'Compute-heavy', tone: 'compute' };
 }

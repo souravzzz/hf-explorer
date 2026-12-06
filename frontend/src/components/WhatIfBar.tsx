@@ -1,7 +1,9 @@
-import React from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   ChevronDown,
   Code2,
+  Layers,
+  PanelRight,
   SlidersHorizontal,
   Sparkles,
 } from 'lucide-react';
@@ -11,8 +13,10 @@ import type {
   OverlayMode,
   WhatIfState,
 } from '../types/ir';
+import type { InspectorTab } from './RightInspector';
 import {
   evalModelTotals,
+  formatArithmeticIntensity,
   formatBytes,
   formatCount,
   formatFlops,
@@ -27,8 +31,10 @@ interface WhatIfBarProps {
   onOverlayChange: (mode: OverlayMode) => void;
   rawOps: boolean;
   onRawOpsChange: (raw: boolean) => void;
-  codeOpen: boolean;
-  onToggleCodeOpen: () => void;
+  inspectorOpen: boolean;
+  inspectorTab: InspectorTab;
+  onOpenInspectorTab: (tab: InspectorTab) => void;
+  onToggleInspectorOpen: () => void;
   onOpenPicker: () => void;
 }
 
@@ -40,6 +46,159 @@ const OVERLAY_OPTIONS: { id: OverlayMode; label: string }[] = [
   { id: 'dtype', label: 'Dtype' },
 ];
 
+const BATCH_PRESETS = [1, 4, 8, 16, 32, 64, 128];
+const SEQ_PRESETS: { label: string; value: number }[] = [
+  { label: '512', value: 512 },
+  { label: '1K', value: 1024 },
+  { label: '4K', value: 4096 },
+  { label: '8K', value: 8192 },
+  { label: '32K', value: 32768 },
+  { label: '64K', value: 65536 },
+  { label: '128K', value: 131072 },
+];
+
+/**
+ * Buffered numeric field with optional power-of-2 sweep preset popover.
+ * Avoids cursor/backspace fighting while typing custom values.
+ */
+const BufferedNumberControl: React.FC<{
+  label: string;
+  title?: string;
+  value: number;
+  min: number;
+  max: number;
+  widthClass?: string;
+  presets: { label: string; value: number }[];
+  onCommit: (val: number) => void;
+}> = ({ label, title, value, min, max, widthClass = 'w-12', presets, onCommit }) => {
+  const [draft, setDraft] = useState(String(value));
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [menuPos, setMenuPos] = useState<{ top: number; left: number }>({ top: 0, left: 0 });
+  const triggerRef = useRef<HTMLDivElement | null>(null);
+  const menuRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    setDraft(String(value));
+  }, [value]);
+
+  useEffect(() => {
+    if (!menuOpen) return;
+    const onDocDown = (e: MouseEvent) => {
+      const target = e.target as Node;
+      if (
+        menuRef.current?.contains(target) ||
+        triggerRef.current?.contains(target)
+      ) {
+        return;
+      }
+      setMenuOpen(false);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setMenuOpen(false);
+    };
+    window.addEventListener('mousedown', onDocDown);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('mousedown', onDocDown);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [menuOpen]);
+
+  const commitDraft = (raw: string) => {
+    const parsed = parseInt(raw.trim(), 10);
+    if (Number.isFinite(parsed)) {
+      const clamped = Math.max(min, Math.min(max, parsed));
+      onCommit(clamped);
+      setDraft(String(clamped));
+    } else {
+      setDraft(String(value));
+    }
+  };
+
+  const toggleMenu = () => {
+    if (!menuOpen && triggerRef.current) {
+      const rect = triggerRef.current.getBoundingClientRect();
+      setMenuPos({ top: rect.bottom + 6, left: rect.left });
+    }
+    setMenuOpen((v) => !v);
+  };
+
+  return (
+    <div ref={triggerRef} className="inline-flex items-center gap-0.5" title={title}>
+      <label className="inline-flex items-center gap-1 text-[var(--ink-muted)]">
+        <span>{label}</span>
+        <input
+          type="text"
+          inputMode="numeric"
+          value={draft}
+          onChange={(e) => {
+            const next = e.target.value.replace(/[^\d]/g, '');
+            setDraft(next);
+            const parsed = parseInt(next, 10);
+            if (Number.isFinite(parsed) && parsed >= min && parsed <= max) {
+              onCommit(parsed);
+            }
+          }}
+          onBlur={() => commitDraft(draft)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter') {
+              commitDraft(draft);
+              (e.target as HTMLInputElement).blur();
+            } else if (e.key === 'Escape') {
+              setDraft(String(value));
+              (e.target as HTMLInputElement).blur();
+            }
+          }}
+          className={`${widthClass} text-right text-[var(--ink-primary)] bg-transparent focus:outline-none border-b border-transparent focus:border-[var(--accent-blue)]`}
+        />
+      </label>
+      <button
+        type="button"
+        onClick={toggleMenu}
+        className="p-0.5 rounded hover:bg-[var(--bg-subtle)] text-[var(--ink-muted)] hover:text-[var(--ink-primary)] transition-colors"
+        aria-label={`Quick ${label} presets`}
+        title={`Quick ${label} sweep presets`}
+      >
+        <ChevronDown className="w-3 h-3" />
+      </button>
+
+      {menuOpen && (
+        <div
+          ref={menuRef}
+          style={{ top: menuPos.top, left: menuPos.left }}
+          className="fixed z-50 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] shadow-lg p-1.5 min-w-[168px]"
+        >
+          <div className="px-1.5 pb-1 text-[10px] font-medium text-[var(--ink-muted)]">
+            Sweep {label} presets
+          </div>
+          <div className="grid grid-cols-4 gap-1">
+            {presets.map((p) => {
+              const active = p.value === value;
+              return (
+                <button
+                  key={p.value}
+                  type="button"
+                  onClick={() => {
+                    onCommit(p.value);
+                    setMenuOpen(false);
+                  }}
+                  className={`px-1.5 py-1 rounded text-[11px] font-mono-code transition-colors ${
+                    active
+                      ? 'bg-[var(--accent)] text-[var(--accent-fg)] font-semibold'
+                      : 'bg-[var(--bg-chrome)] text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]'
+                  }`}
+                >
+                  {p.label}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};
+
 export const WhatIfBar: React.FC<WhatIfBarProps> = ({
   ir,
   loading,
@@ -49,11 +208,13 @@ export const WhatIfBar: React.FC<WhatIfBarProps> = ({
   onOverlayChange,
   rawOps,
   onRawOpsChange,
-  codeOpen,
-  onToggleCodeOpen,
+  inspectorOpen,
+  inspectorTab,
+  onOpenInspectorTab,
+  onToggleInspectorOpen,
   onOpenPicker,
 }) => {
-  const totals = ir ? evalModelTotals(ir, whatIf) : null;
+  const totals = ir && !inspectorOpen ? evalModelTotals(ir, whatIf) : null;
 
   const setExecMode = (mode: ExecMode) => {
     if (mode === 'decode') {
@@ -75,8 +236,8 @@ export const WhatIfBar: React.FC<WhatIfBarProps> = ({
     <header className="h-12 px-3 border-b border-[var(--border-hairline)] bg-[var(--bg-chrome)] flex items-center justify-between gap-2 shrink-0 select-none">
       {/* Left: Brand + Model Picker Trigger */}
       <div className="flex items-center gap-2 min-w-0">
-        <div className="flex items-center gap-1.5 pr-2 border-r border-[var(--border-hairline)]">
-          <div className="w-6 h-6 rounded-md bg-[#111827] text-white flex items-center justify-center font-display text-xs font-bold tracking-tight">
+        <div className="flex items-center gap-1.5 pr-2 border-r border-[var(--border-hairline)] shrink-0">
+          <div className="w-6 h-6 rounded-md bg-[var(--accent)] text-[var(--accent-fg)] flex items-center justify-center font-display text-xs font-bold tracking-tight">
             X
           </div>
           <span className="font-display font-semibold text-sm tracking-tight text-[var(--ink-primary)] hidden sm:inline">
@@ -88,14 +249,14 @@ export const WhatIfBar: React.FC<WhatIfBarProps> = ({
           type="button"
           onClick={onOpenPicker}
           data-testid="model-picker-btn"
-          className="flex items-center gap-2 px-2.5 py-1 rounded-md bg-white border border-[var(--border-strong)] hover:border-[#111827] text-left transition-colors min-w-0 max-w-[280px]"
+          className="flex items-center gap-2 px-2.5 py-1 rounded-md bg-[var(--bg-surface)] border border-[var(--border-strong)] hover:border-[var(--ink-primary)] text-left transition-colors min-w-0 max-w-[270px]"
           title="Switch Hugging Face model (Hub repo, local path, or preset)"
         >
           <span className="truncate font-display font-semibold text-[13px] text-[var(--ink-primary)]">
             {loading ? 'Tracing model…' : ir ? ir.model.display_name : 'Select model'}
           </span>
           {ir && !loading && (
-            <span className="font-mono-code text-[11px] px-1.5 py-0.5 rounded bg-[var(--bg-subtle)] text-[var(--ink-secondary)] shrink-0">
+            <span className="font-mono-code text-[10.5px] px-1.5 py-0.5 rounded bg-[var(--bg-subtle)] text-[var(--ink-secondary)] shrink-0">
               {formatCount(ir.model.total_params)}
               {ir.model.active_params < ir.model.total_params * 0.9
                 ? ` · ${formatCount(ir.model.active_params)} act`
@@ -106,10 +267,10 @@ export const WhatIfBar: React.FC<WhatIfBarProps> = ({
         </button>
       </div>
 
-      {/* Center: Prefill/Decode + B / S / KV + Authentic Precision & HW-Independent Telemetry */}
-      <div className="flex items-center gap-2 overflow-x-auto">
+      {/* Center: Execution Phase + Buffered B / S / KV Sweep Controls */}
+      <div className="flex items-center gap-2">
         <div
-          className="inline-flex rounded-md border border-[var(--border-hairline)] bg-white p-0.5"
+          className="inline-flex rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-0.5"
           role="group"
           aria-label="Execution phase"
         >
@@ -119,7 +280,7 @@ export const WhatIfBar: React.FC<WhatIfBarProps> = ({
             onClick={() => setExecMode('prefill')}
             className={`px-2 py-0.5 rounded text-[11.5px] font-medium transition-colors ${
               whatIf.execMode === 'prefill'
-                ? 'bg-[#111827] text-white'
+                ? 'bg-[var(--accent)] text-[var(--accent-fg)]'
                 : 'text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]'
             }`}
           >
@@ -131,7 +292,7 @@ export const WhatIfBar: React.FC<WhatIfBarProps> = ({
             onClick={() => setExecMode('decode')}
             className={`px-2 py-0.5 rounded text-[11.5px] font-medium transition-colors ${
               whatIf.execMode === 'decode'
-                ? 'bg-[#111827] text-white'
+                ? 'bg-[var(--accent)] text-[var(--accent-fg)]'
                 : 'text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]'
             }`}
           >
@@ -139,121 +300,73 @@ export const WhatIfBar: React.FC<WhatIfBarProps> = ({
           </button>
         </div>
 
-        <div className="flex items-center gap-1.5 text-[11.5px] font-mono-code bg-white border border-[var(--border-hairline)] rounded-md px-2 py-0.5">
-          <label className="flex items-center gap-1 text-[var(--ink-muted)]">
-            <span>B</span>
-            <input
-              type="number"
-              min={1}
-              max={256}
-              value={whatIf.batchSize}
-              onChange={(e) =>
-                onWhatIfChange({
-                  ...whatIf,
-                  batchSize: Math.max(1, parseInt(e.target.value || '1', 10)),
-                })
-              }
-              className="w-10 text-right text-[var(--ink-primary)] bg-transparent focus:outline-none border-b border-transparent focus:border-[#2563eb]"
-            />
-          </label>
+        <div className="flex items-center gap-2 text-[11.5px] font-mono-code bg-[var(--bg-surface)] border border-[var(--border-hairline)] rounded-md px-2 py-0.5">
+          <BufferedNumberControl
+            label="B"
+            title="Batch size (click arrow for sweep presets)"
+            value={whatIf.batchSize}
+            min={1}
+            max={512}
+            widthClass="w-8"
+            presets={BATCH_PRESETS.map((v) => ({ label: String(v), value: v }))}
+            onCommit={(batchSize) => onWhatIfChange({ ...whatIf, batchSize })}
+          />
           <span className="text-[var(--border-strong)]">|</span>
           {whatIf.execMode === 'prefill' ? (
-            <label className="flex items-center gap-1 text-[var(--ink-muted)]">
-              <span>S</span>
-              <input
-                type="number"
-                min={1}
-                max={131072}
-                step={128}
-                value={whatIf.seqLen}
-                onChange={(e) =>
-                  onWhatIfChange({
-                    ...whatIf,
-                    seqLen: Math.max(1, parseInt(e.target.value || '1', 10)),
-                  })
-                }
-                className="w-14 text-right text-[var(--ink-primary)] bg-transparent focus:outline-none border-b border-transparent focus:border-[#2563eb]"
-              />
-            </label>
+            <BufferedNumberControl
+              label="S"
+              title="Prompt sequence length (click arrow for sweep presets)"
+              value={whatIf.seqLen}
+              min={1}
+              max={131072}
+              widthClass="w-12"
+              presets={SEQ_PRESETS}
+              onCommit={(seqLen) => onWhatIfChange({ ...whatIf, seqLen })}
+            />
           ) : (
-            <label
-              className="flex items-center gap-1 text-[var(--ink-muted)]"
-              title="Cached prompt + generated context length (S=1 token generated)"
-            >
-              <span>KV</span>
-              <input
-                type="number"
-                min={1}
-                max={131072}
-                step={256}
-                value={whatIf.kvLen}
-                onChange={(e) =>
-                  onWhatIfChange({
-                    ...whatIf,
-                    kvLen: Math.max(1, parseInt(e.target.value || '1', 10)),
-                  })
-                }
-                className="w-14 text-right text-[var(--ink-primary)] bg-transparent focus:outline-none border-b border-transparent focus:border-[#2563eb]"
-              />
-            </label>
+            <BufferedNumberControl
+              label="KV"
+              title="Cached context length (S=1 generated token; click arrow for presets)"
+              value={whatIf.kvLen}
+              min={1}
+              max={131072}
+              widthClass="w-12"
+              presets={SEQ_PRESETS}
+              onCommit={(kvLen) => onWhatIfChange({ ...whatIf, kvLen })}
+            />
           )}
         </div>
 
-        {/* Authentic Per-Model Precision Readout (no misleading single-precision override!) */}
-        {ir && (
-          <div
-            className="hidden lg:flex items-center gap-1.5 text-[10.5px] font-mono-code px-2 py-1 rounded-md bg-white border border-[var(--border-hairline)] text-[var(--ink-secondary)]"
-            title={`Authentic model precision (source: ${ir.model.dtype_source}). Weights: ${ir.model.weight_dtype_summary} (${formatBytes(ir.model.total_weight_bytes)} total); Activations: ${ir.model.activation_dtype}`}
-          >
-            <span className="text-[var(--ink-muted)]">W:</span>
-            <span className="text-[var(--ink-primary)] font-medium truncate max-w-[160px]">
-              {ir.model.weight_dtype_summary}
-            </span>
-            <span className="text-[var(--border-strong)]">·</span>
-            <span className="text-[var(--ink-muted)]">A:</span>
-            <span>{ir.model.activation_dtype}</span>
-          </div>
-        )}
-
-        {/* Strictly HW-Independent Structural Telemetry */}
+        {/* Compact Model Telemetry Pill shown ONLY when Right Inspector is hidden */}
         {totals && (
-          <div
-            className="hidden xl:flex items-center gap-2 text-[11px] font-mono-code px-2.5 py-1 rounded-md bg-white border border-[var(--border-hairline)] text-[var(--ink-secondary)]"
+          <button
+            type="button"
+            onClick={() => onOpenInspectorTab('details')}
+            className="hidden lg:flex items-center gap-2 text-[11px] font-mono-code px-2.5 py-1 rounded-md bg-[var(--bg-surface)] border border-[var(--border-hairline)] hover:border-[var(--border-strong)] text-[var(--ink-secondary)] transition-colors"
             data-testid="telemetry-pill"
+            title="Click to open full Model Overview in Inspector (I)"
           >
-            <span title={`Linear: ${formatFlops(totals.linearFlops)} · Attn: ${formatFlops(totals.attentionFlops)}`}>
-              {formatFlops(totals.flops)}
-            </span>
+            <span>{formatFlops(totals.flops)}</span>
             <span className="text-[var(--border-strong)]">·</span>
-            <span
-              title={`Weight Read: ${formatBytes(totals.weightReadBytes)} · KV: ${formatBytes(totals.kvBytes)} · SSM State: ${formatBytes(totals.stateBytes)}`}
-            >
-              Read {formatBytes(totals.totalMemoryBytes)}
-            </span>
+            <span>{formatBytes(totals.totalMemoryBytes)}</span>
             <span className="text-[var(--border-strong)]">·</span>
-            <span
-              className="px-1.5 py-0.2 rounded bg-[var(--bg-subtle)] text-[var(--ink-primary)] font-semibold"
-              title="HW-independent Arithmetic Intensity: Step FLOPs / (Weight Read + KV + State Bytes)"
-            >
-              {totals.arithmeticIntensity < 10
-                ? totals.arithmeticIntensity.toFixed(2)
-                : Math.round(totals.arithmeticIntensity)}{' '}
-              F/B
+            <span className="px-1.5 py-[1px] rounded bg-[var(--bg-subtle)] text-[var(--ink-primary)] font-semibold">
+              {formatArithmeticIntensity(totals.arithmeticIntensity)}
             </span>
-          </div>
+          </button>
         )}
       </div>
 
-      {/* Right: Overlay + Raw Ops + Export CSV/JSON */}
+      {/* Right: Overlay + Raw Ops + Inspector Pane Controls */}
       <div className="flex items-center gap-1.5 shrink-0">
-        <div className="flex items-center gap-1 bg-white border border-[var(--border-hairline)] rounded-md px-2 py-1">
+        <div className="flex items-center gap-1 bg-[var(--bg-surface)] border border-[var(--border-hairline)] rounded-md px-2 py-1">
           <Sparkles className="w-3.5 h-3.5 text-[var(--ink-muted)]" />
           <select
             data-testid="overlay-select"
             value={overlay}
             onChange={(e) => onOverlayChange(e.target.value as OverlayMode)}
             className="text-[11.5px] font-medium bg-transparent text-[var(--ink-primary)] focus:outline-none cursor-pointer"
-            title="Diagram X-Ray overlay"
+            title="Diagram X-Ray color overlay"
           >
             {OVERLAY_OPTIONS.map((o) => (
               <option key={o.id} value={o.id}>
@@ -269,8 +382,8 @@ export const WhatIfBar: React.FC<WhatIfBarProps> = ({
           onClick={() => onRawOpsChange(!rawOps)}
           className={`flex items-center gap-1 px-2 py-1 rounded-md border text-[11.5px] font-medium transition-colors ${
             rawOps
-              ? 'bg-[#111827] text-white border-[#111827]'
-              : 'bg-white text-[var(--ink-secondary)] border-[var(--border-hairline)] hover:border-[var(--border-strong)]'
+              ? 'bg-[var(--accent)] text-[var(--accent-fg)] border-[var(--accent)]'
+              : 'bg-[var(--bg-surface)] text-[var(--ink-secondary)] border-[var(--border-hairline)] hover:border-[var(--border-strong)]'
           }`}
           title="Toggle low-level tensor plumbing ops (view, transpose, mask prep)"
         >
@@ -279,20 +392,45 @@ export const WhatIfBar: React.FC<WhatIfBarProps> = ({
         </button>
 
         {ir && (
-          <button
-            type="button"
-            data-testid="code-pane-toggle"
-            onClick={onToggleCodeOpen}
-            className={`flex items-center gap-1 px-2 py-1 rounded-md border text-[11.5px] font-medium transition-colors ${
-              codeOpen
-                ? 'bg-[#111827] text-white border-[#111827]'
-                : 'bg-white text-[var(--ink-secondary)] border-[var(--border-hairline)] hover:border-[var(--border-strong)]'
-            }`}
-            title="Show or hide synced HF reference code pane (C)"
-          >
-            <Code2 className="w-3.5 h-3.5" />
-            <span>Code</span>
-          </button>
+          inspectorOpen ? (
+            <button
+              type="button"
+              data-testid="inspector-toggle-btn"
+              onClick={onToggleInspectorOpen}
+              className="flex items-center gap-1.5 px-2.5 py-1 rounded-md border text-[11.5px] font-medium bg-[var(--accent)] text-[var(--accent-fg)] border-[var(--accent)] hover:opacity-90 transition-opacity"
+              title={`Hide Inspector pane (]) · Active: ${inspectorTab === 'code' ? 'Code' : 'Details'}`}
+            >
+              <PanelRight className="w-3.5 h-3.5" />
+              <span className="hidden md:inline">Inspector</span>
+            </button>
+          ) : (
+            <div
+              className="inline-flex items-center rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] p-0.5"
+              role="group"
+              aria-label="Open Inspector pane"
+            >
+              <button
+                type="button"
+                data-testid="open-details-btn"
+                onClick={() => onOpenInspectorTab('details')}
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11.5px] font-medium text-[var(--ink-primary)] hover:bg-[var(--bg-subtle)] transition-colors"
+                title="Open Inspector at Details (I)"
+              >
+                <Layers className="w-3.5 h-3.5" />
+                <span>Details</span>
+              </button>
+              <button
+                type="button"
+                data-testid="code-pane-toggle"
+                onClick={() => onOpenInspectorTab('code')}
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11.5px] font-medium text-[var(--ink-primary)] hover:bg-[var(--bg-subtle)] transition-colors"
+                title="Open Inspector at Code (C)"
+              >
+                <Code2 className="w-3.5 h-3.5" />
+                <span>Code</span>
+              </button>
+            </div>
+          )
         )}
       </div>
     </header>

@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Loader2 } from 'lucide-react';
+import { Code2, Layers, Loader2, PanelRightOpen } from 'lucide-react';
 import type {
   GraphEdge,
   ModelIR,
@@ -11,9 +11,13 @@ import type {
 import { WhatIfBar } from './components/WhatIfBar';
 import { ModelPicker } from './components/ModelPicker';
 import { DiagramCanvas } from './components/DiagramCanvas';
-import { CodePane } from './components/CodePane';
-import { InspectorDrawer } from './components/InspectorDrawer';
+import { RightInspector, type InspectorTab } from './components/RightInspector';
 import { getAncestorIds, mapCodeLineToNode, mapNodeToCode } from './lib/sourceSync';
+
+function computeDefaultInspectorWidth(): number {
+  if (typeof window === 'undefined') return 480;
+  return Math.round(Math.min(620, Math.max(400, window.innerWidth * 0.43)));
+}
 
 export const App: React.FC = () => {
   const [presets, setPresets] = useState<PresetSummary[]>([]);
@@ -31,11 +35,22 @@ export const App: React.FC = () => {
   const [rawOps, setRawOps] = useState(false);
   const [overlay, setOverlay] = useState<OverlayMode>('family');
 
-  // Code pane state (hidden by default; opened via Code button or 'C' shortcut)
-  const [codeOpen, setCodeOpen] = useState(false);
+  // Unified Right Inspector state (default OPEN on Details / Model Overview)
+  const [inspectorOpen, setInspectorOpen] = useState<boolean>(true);
+  const [inspectorTab, setInspectorTab] = useState<InspectorTab>('details');
+  const [inspectorWidth, setInspectorWidth] = useState<number>(computeDefaultInspectorWidth);
+  const [isDraggingSplit, setIsDraggingSplit] = useState(false);
+  const draggingRef = useRef(false);
+
+  // Synced Code browser state
   const [activeFile, setActiveFile] = useState<string>('');
   const [scrollToLine, setScrollToLine] = useState<number | null>(null);
   const [scrollNonce, setScrollNonce] = useState(0);
+  const [lineMatchInfo, setLineMatchInfo] = useState<{
+    current: number;
+    total: number;
+    line: number;
+  } | null>(null);
 
   // Live Prefill / Decode What-If state (no global weight precision override!)
   const [whatIf, setWhatIf] = useState<WhatIfState>({
@@ -44,10 +59,6 @@ export const App: React.FC = () => {
     seqLen: 4096,
     kvLen: 4096,
   });
-
-  // Draggable split pane ratio
-  const [splitPct, setSplitPct] = useState(52);
-  const draggingRef = useRef(false);
 
   const loadModel = useCallback(async (target: string, fetchSafetensors = true) => {
     setLoading(true);
@@ -74,6 +85,7 @@ export const App: React.FC = () => {
       setSelectedNodeId(null);
       setSelectedEdge(null);
       setFocusOrigin(null);
+      setLineMatchInfo(null);
       const primary =
         Object.values(data.sources).find((s) => s.is_primary)?.file_id ||
         Object.keys(data.sources)[0] ||
@@ -108,21 +120,33 @@ export const App: React.FC = () => {
     })();
   }, [loadModel]);
 
+  // Draggable vertical splitter for Right Inspector
   useEffect(() => {
+    const clampWidth = (w: number) => {
+      const maxW = Math.max(420, Math.round(window.innerWidth * 0.65));
+      return Math.max(360, Math.min(maxW, Math.round(w)));
+    };
     const onMove = (e: MouseEvent) => {
       if (!draggingRef.current) return;
-      const pct = (e.clientX / window.innerWidth) * 100;
-      setSplitPct(Math.max(28, Math.min(72, pct)));
+      const nextWidth = window.innerWidth - e.clientX;
+      setInspectorWidth(clampWidth(nextWidth));
     };
     const onUp = () => {
+      if (!draggingRef.current) return;
       draggingRef.current = false;
+      setIsDraggingSplit(false);
       document.body.style.cursor = '';
+    };
+    const onResize = () => {
+      setInspectorWidth((cur) => clampWidth(cur));
     };
     window.addEventListener('mousemove', onMove);
     window.addEventListener('mouseup', onUp);
+    window.addEventListener('resize', onResize);
     return () => {
       window.removeEventListener('mousemove', onMove);
       window.removeEventListener('mouseup', onUp);
+      window.removeEventListener('resize', onResize);
     };
   }, []);
 
@@ -138,35 +162,49 @@ export const App: React.FC = () => {
     return mapNodeToCode(ir, selectedNodeId);
   }, [ir, selectedNodeId]);
 
-  const handleSelectNodeFromDiagram = useCallback(
-    (nodeId: string | null) => {
-      setSelectedEdge(null);
-      setSelectedNodeId(nodeId);
-      setFocusOrigin(nodeId ? 'diagram' : null);
-      if (ir && nodeId) {
-        const mapped = mapNodeToCode(ir, nodeId);
-        if (mapped.primaryFile) setActiveFile(mapped.primaryFile);
-        if (mapped.scrollLine != null) {
-          setScrollToLine(mapped.scrollLine);
-          setScrollNonce((n) => n + 1);
-        }
+  const syncCodeToNode = useCallback(
+    (nodeId: string) => {
+      if (!ir) return;
+      const mapped = mapNodeToCode(ir, nodeId);
+      if (mapped.primaryFile) setActiveFile(mapped.primaryFile);
+      if (mapped.scrollLine != null) {
+        setScrollToLine(mapped.scrollLine);
+        setScrollNonce((n) => n + 1);
       }
     },
     [ir]
   );
 
-  const handleSelectEdge = useCallback(
-    (edge: GraphEdge | null) => {
-      setSelectedEdge(edge);
-      if (edge) {
-        setSelectedNodeId(null);
-        setFocusOrigin(null);
+  const handleSelectNodeFromDiagram = useCallback(
+    (nodeId: string | null) => {
+      setSelectedEdge(null);
+      setSelectedNodeId(nodeId);
+      setFocusOrigin(nodeId ? 'diagram' : null);
+      setLineMatchInfo(null);
+      if (nodeId) {
+        syncCodeToNode(nodeId);
       }
     },
-    []
+    [syncCodeToNode]
   );
 
-  // Jump to any node (e.g. from quick search `/` or edge Inspector), auto-expanding ancestors
+  const handleSelectEdge = useCallback((edge: GraphEdge | null) => {
+    setSelectedEdge(edge);
+    setLineMatchInfo(null);
+    if (edge) {
+      setSelectedNodeId(null);
+      setFocusOrigin(null);
+    }
+  }, []);
+
+  const handleClearSelection = useCallback(() => {
+    setSelectedNodeId(null);
+    setSelectedEdge(null);
+    setFocusOrigin(null);
+    setLineMatchInfo(null);
+  }, []);
+
+  // Jump to any node (e.g. from quick search `/`, Model Overview bottleneck, or edge Inspector), auto-expanding ancestors
   const handleJumpToNode = useCallback(
     (nodeId: string) => {
       if (!ir) return;
@@ -182,14 +220,10 @@ export const App: React.FC = () => {
       setSelectedEdge(null);
       setSelectedNodeId(nodeId);
       setFocusOrigin('code');
-      const mapped = mapNodeToCode(ir, nodeId);
-      if (mapped.primaryFile) setActiveFile(mapped.primaryFile);
-      if (mapped.scrollLine != null) {
-        setScrollToLine(mapped.scrollLine);
-        setScrollNonce((n) => n + 1);
-      }
+      setLineMatchInfo(null);
+      syncCodeToNode(nodeId);
     },
-    [ir]
+    [ir, syncCodeToNode]
   );
 
   // Code -> Diagram sync (supports sub-line col_offset & cycling multi-op lines)
@@ -206,41 +240,73 @@ export const App: React.FC = () => {
       setSelectedEdge(null);
       setSelectedNodeId(hit.nodeId);
       setFocusOrigin('code');
+      const idx = Math.max(0, hit.allMatches.indexOf(hit.nodeId));
+      setLineMatchInfo(
+        hit.allMatches.length > 1
+          ? { current: idx + 1, total: hit.allMatches.length, line: lineNumber }
+          : null
+      );
     },
     [ir, rawOps, selectedNodeId]
   );
 
-  const handleOpenCodeForNode = useCallback(
-    (nodeId: string) => {
-      setCodeOpen(true);
-      if (ir) {
-        const mapped = mapNodeToCode(ir, nodeId);
-        if (mapped.primaryFile) setActiveFile(mapped.primaryFile);
-        if (mapped.scrollLine != null) {
-          setScrollToLine(mapped.scrollLine);
-          setScrollNonce((n) => n + 1);
-        }
+  const handleOpenInspectorTab = useCallback(
+    (tab: InspectorTab) => {
+      setInspectorOpen(true);
+      setInspectorTab(tab);
+      if (tab === 'code' && selectedNodeId) {
+        syncCodeToNode(selectedNodeId);
       }
     },
-    [ir]
+    [selectedNodeId, syncCodeToNode]
   );
 
-  const handleToggleCodeOpen = useCallback(() => {
-    setCodeOpen((prev) => {
+  const handleToggleInspectorTab = useCallback(
+    (tab: InspectorTab) => {
+      if (inspectorOpen && inspectorTab === tab) {
+        setInspectorOpen(false);
+        return;
+      }
+      setInspectorOpen(true);
+      setInspectorTab(tab);
+      if (tab === 'code' && selectedNodeId) {
+        syncCodeToNode(selectedNodeId);
+      }
+    },
+    [inspectorOpen, inspectorTab, selectedNodeId, syncCodeToNode]
+  );
+
+  const handleToggleInspectorOpen = useCallback(() => {
+    setInspectorOpen((prev) => {
       const next = !prev;
-      if (next && ir && selectedNodeId) {
-        const mapped = mapNodeToCode(ir, selectedNodeId);
-        if (mapped.primaryFile) setActiveFile(mapped.primaryFile);
-        if (mapped.scrollLine != null) {
-          setScrollToLine(mapped.scrollLine);
-          setScrollNonce((n) => n + 1);
-        }
+      if (next && inspectorTab === 'code' && selectedNodeId) {
+        syncCodeToNode(selectedNodeId);
       }
       return next;
     });
-  }, [ir, selectedNodeId]);
+  }, [inspectorTab, selectedNodeId, syncCodeToNode]);
 
-  const handleJumpToRef = useCallback((ref: SourceRef) => {
+  const handleFlipInspectorTab = useCallback(() => {
+    const nextTab: InspectorTab = inspectorTab === 'details' ? 'code' : 'details';
+    setInspectorOpen(true);
+    setInspectorTab(nextTab);
+    if (nextTab === 'code' && selectedNodeId) {
+      syncCodeToNode(selectedNodeId);
+    }
+  }, [inspectorTab, selectedNodeId, syncCodeToNode]);
+
+  const handleOpenCodeForNode = useCallback(
+    (nodeId: string) => {
+      setInspectorOpen(true);
+      setInspectorTab('code');
+      syncCodeToNode(nodeId);
+    },
+    [syncCodeToNode]
+  );
+
+  const handleJumpToCodeRef = useCallback((ref: SourceRef) => {
+    setInspectorOpen(true);
+    setInspectorTab('code');
     setActiveFile(ref.file);
     setScrollToLine(ref.start_line);
     setScrollNonce((n) => n + 1);
@@ -306,13 +372,15 @@ export const App: React.FC = () => {
         onOverlayChange={setOverlay}
         rawOps={rawOps}
         onRawOpsChange={setRawOps}
-        codeOpen={codeOpen}
-        onToggleCodeOpen={handleToggleCodeOpen}
+        inspectorOpen={inspectorOpen}
+        inspectorTab={inspectorTab}
+        onOpenInspectorTab={handleOpenInspectorTab}
+        onToggleInspectorOpen={handleToggleInspectorOpen}
         onOpenPicker={() => setPickerOpen(true)}
       />
 
       {error && (
-        <div className="px-4 py-2 bg-[#fef2f2] border-b border-[#fecaca] text-xs text-[#991b1b] flex items-center justify-between">
+        <div className="px-4 py-2 bg-[#fef2f2] border-b border-[#fecaca] text-xs text-[#991b1b] flex items-center justify-between shrink-0">
           <span>{error}</span>
           <button
             type="button"
@@ -324,99 +392,141 @@ export const App: React.FC = () => {
         </div>
       )}
 
-      {/* Main Split Workbench */}
+      {/* Main Two-Pane Vertical Split Workbench */}
       <main className="flex-1 flex min-h-0 overflow-hidden relative">
         {ir ? (
           <>
-            {/* Left Pane: Schematic SVG Canvas + Diagnostic Inspector */}
-            <section
-              style={{ width: codeOpen ? `${splitPct}%` : '100%' }}
-              className="h-full flex flex-col min-w-0 overflow-hidden"
-            >
-              <div className="flex-1 min-h-0 overflow-hidden">
-                <DiagramCanvas
-                  ir={ir}
-                  expandedIds={expandedIds}
-                  selectedNodeId={selectedNodeId}
-                  selectedEdge={selectedEdge}
-                  focusOrigin={focusOrigin}
-                  rawOps={rawOps}
-                  overlay={overlay}
-                  whatIf={whatIf}
-                  disabled={loading}
-                  onSelectNode={handleSelectNodeFromDiagram}
-                  onSelectEdge={handleSelectEdge}
-                  onJumpToNode={handleJumpToNode}
-                  onToggleExpand={handleToggleExpand}
-                  onCollapseContainer={handleCollapseContainer}
-                  onToggleCodePane={handleToggleCodeOpen}
-                  onExpandAll={handleExpandOneLevel}
-                  onCollapseAll={handleCollapseAll}
-                />
-              </div>
-              <InspectorDrawer
+            {/* Left Pane: Full-Height Vertical Model X-Ray Canvas */}
+            <section className="flex-1 h-full min-w-0 overflow-hidden">
+              <DiagramCanvas
                 ir={ir}
-                node={selectedNode}
-                edge={selectedEdge}
+                expandedIds={expandedIds}
+                selectedNodeId={selectedNodeId}
+                selectedEdge={selectedEdge}
+                focusOrigin={focusOrigin}
+                rawOps={rawOps}
+                overlay={overlay}
                 whatIf={whatIf}
-                codeOpen={codeOpen}
-                onSelectNode={handleJumpToNode}
-                onOpenCodeForNode={handleOpenCodeForNode}
-                onClose={() => {
-                  setSelectedNodeId(null);
-                  setSelectedEdge(null);
-                }}
+                inspectorOpen={inspectorOpen}
+                disabled={loading}
+                onSelectNode={handleSelectNodeFromDiagram}
+                onSelectEdge={handleSelectEdge}
+                onJumpToNode={handleJumpToNode}
+                onToggleExpand={handleToggleExpand}
+                onCollapseContainer={handleCollapseContainer}
+                onToggleInspectorOpen={handleToggleInspectorOpen}
+                onOpenInspectorTab={handleOpenInspectorTab}
+                onToggleInspectorTab={handleToggleInspectorTab}
+                onFlipInspectorTab={handleFlipInspectorTab}
+                onExpandAll={handleExpandOneLevel}
+                onCollapseAll={handleCollapseAll}
               />
             </section>
 
-            {codeOpen && (
+            {inspectorOpen ? (
               <>
-                {/* Draggable Splitter */}
+                {/* Draggable Vertical Splitter (double-click to reset width) */}
                 <div
                   role="separator"
                   aria-orientation="vertical"
+                  aria-label="Resize X-Ray and Inspector panes"
                   onMouseDown={() => {
                     draggingRef.current = true;
+                    setIsDraggingSplit(true);
                     document.body.style.cursor = 'col-resize';
                   }}
-                  className="w-1.5 bg-[var(--border-hairline)] hover:bg-[#2563eb]/50 cursor-col-resize transition-colors shrink-0"
-                  title="Drag to resize diagram and code panes"
-                />
-
-                {/* Right Pane: Synced HF Reference Code (CodeMirror 6) */}
-                <section
-                  style={{ width: `${100 - splitPct}%` }}
-                  className="h-full min-w-0 overflow-hidden"
+                  onDoubleClick={() => setInspectorWidth(computeDefaultInspectorWidth())}
+                  className={`w-1.5 cursor-col-resize transition-colors shrink-0 relative group ${
+                    isDraggingSplit
+                      ? 'bg-[var(--accent-blue)]'
+                      : 'bg-[var(--border-hairline)] hover:bg-[var(--accent-blue)]/60'
+                  }`}
+                  title="Drag to resize · Double-click to reset"
                 >
-                  <CodePane
+                  <div className="absolute inset-y-0 -left-1 -right-1" />
+                </div>
+
+                {/* Right Pane: Full-Height Unified Inspector (Details | Code) */}
+                <div
+                  style={{ width: `${inspectorWidth}px` }}
+                  className="h-full shrink-0 min-w-[340px] max-w-[65vw] overflow-hidden"
+                >
+                  <RightInspector
                     ir={ir}
+                    activeTab={inspectorTab}
+                    onChangeTab={handleOpenInspectorTab}
+                    onCollapse={() => setInspectorOpen(false)}
+                    selectedNode={selectedNode}
+                    selectedEdge={selectedEdge}
+                    whatIf={whatIf}
                     activeFile={activeFile}
                     onSelectFile={setActiveFile}
                     highlightedLines={highlightedLines}
                     callChain={codeSync.callChain}
                     scrollToLine={scrollToLine}
                     scrollNonce={scrollNonce}
-                    whatIf={whatIf}
-                    onClickLine={handleClickCodeLine}
-                    onJumpToRef={handleJumpToRef}
+                    lineMatchInfo={lineMatchInfo}
+                    onSelectNode={handleJumpToNode}
+                    onClearSelection={handleClearSelection}
+                    onOpenCodeForNode={handleOpenCodeForNode}
+                    onClickCodeLine={handleClickCodeLine}
+                    onJumpToCodeRef={handleJumpToCodeRef}
                   />
-                </section>
+                </div>
               </>
+            ) : (
+              /* Docked Right-Edge Re-Expand Rail when Inspector is Hidden */
+              <div
+                data-testid="inspector-collapsed-rail"
+                className="w-9 h-full border-l border-[var(--border-hairline)] bg-[var(--bg-chrome)] flex flex-col items-center py-2.5 gap-1.5 shrink-0 select-none"
+              >
+                <button
+                  type="button"
+                  onClick={handleToggleInspectorOpen}
+                  className="p-1.5 rounded-md text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] transition-colors"
+                  title="Expand Inspector pane (])"
+                  aria-label="Expand Inspector pane"
+                >
+                  <PanelRightOpen className="w-4 h-4" />
+                </button>
+                <div className="w-4 h-px bg-[var(--border-hairline)] my-0.5" />
+                <button
+                  type="button"
+                  onClick={() => handleOpenInspectorTab('details')}
+                  className="p-1.5 rounded-md text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] transition-colors"
+                  title="Open Details view (I)"
+                  aria-label="Open Details view"
+                >
+                  <Layers className="w-4 h-4" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleOpenInspectorTab('code')}
+                  className="p-1.5 rounded-md text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] transition-colors"
+                  title="Open Code view (C)"
+                  aria-label="Open Code view"
+                >
+                  <Code2 className="w-4 h-4" />
+                </button>
+              </div>
             )}
           </>
         ) : (
           <div className="flex-1 flex flex-col items-center justify-center gap-3 text-[var(--ink-secondary)]">
             <div className="font-display text-lg font-semibold text-[var(--ink-primary)]">
-              {loading ? 'Tracing Hugging Face model on meta device…' : 'Select a Hugging Face model to inspect'}
+              {loading
+                ? 'Tracing Hugging Face model on meta device…'
+                : 'Select a Hugging Face model to inspect'}
             </div>
             <p className="text-xs text-[var(--ink-muted)]">
-              Zero weight downloads — verified shapes, packed dtypes, FLOPs/Byte, and multi-file code sync.
+              Zero weight downloads — verified shapes, packed dtypes, FLOPs/Byte, and multi-file
+              code sync.
             </p>
             {!loading && (
               <button
                 type="button"
                 onClick={() => setPickerOpen(true)}
-                className="mt-1 px-4 py-2 rounded-lg bg-[#111827] text-white text-sm font-medium hover:bg-[#1f2937]"
+                className="mt-1 px-4 py-2 rounded-lg bg-[var(--accent)] text-[var(--accent-fg)] text-sm font-medium hover:opacity-90 transition-opacity"
               >
                 Open Model Picker
               </button>
@@ -432,14 +542,15 @@ export const App: React.FC = () => {
             aria-live="polite"
             className="fixed inset-0 z-50 bg-black/25 backdrop-blur-[2px] flex items-center justify-center p-4"
           >
-            <div className="bg-white border border-[var(--border-strong)] rounded-xl shadow-xl px-6 py-5 max-w-sm w-full flex flex-col items-center text-center gap-3">
-              <Loader2 className="w-7 h-7 text-[#111827] animate-spin" />
+            <div className="bg-[var(--bg-surface)] border border-[var(--border-strong)] rounded-xl shadow-xl px-6 py-5 max-w-sm w-full flex flex-col items-center text-center gap-3">
+              <Loader2 className="w-7 h-7 text-[var(--ink-primary)] animate-spin" />
               <div>
                 <div className="font-display font-semibold text-sm text-[var(--ink-primary)]">
                   Tracing {loadingTarget || 'model'}…
                 </div>
                 <p className="text-[11.5px] text-[var(--ink-muted)] mt-1">
-                  Resolving config, probing safetensors headers, running meta trace, and verifying IR invariants.
+                  Resolving config, probing safetensors headers, running meta trace, and verifying
+                  IR invariants.
                 </p>
               </div>
             </div>

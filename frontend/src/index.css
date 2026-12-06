@@ -2,14 +2,27 @@
 
 :root {
   --bg-canvas: #ffffff;
-  --bg-chrome: #f7f8fa;
+  --bg-chrome: #f6f7f9;
   --bg-surface: #ffffff;
-  --bg-subtle: #f1f3f6;
+  --bg-subtle: #eff2f5;
+  --bg-hover: #e8ecf1;
   --border-hairline: #e2e6ec;
-  --border-strong: #cbd2dc;
+  --border-strong: #c9d1dc;
   --ink-primary: #111827;
-  --ink-secondary: #4b5563;
-  --ink-muted: #6b7280;
+  --ink-secondary: #475569;
+  --ink-muted: #64748b;
+  --accent: #111827;
+  --accent-fg: #ffffff;
+  --accent-blue: #2563eb;
+  --accent-blue-soft: #eff6ff;
+  --accent-teal: #0f766e;
+  --accent-amber: #b45309;
+  --accent-amber-soft: #fffbeb;
+  --accent-purple: #7c3aed;
+  --accent-cyan: #0e7490;
+  --focus-ring: #2563eb;
+  --scrollbar-thumb: rgba(100, 116, 139, 0.28);
+  --scrollbar-thumb-hover: rgba(100, 116, 139, 0.48);
 
   /* Semantic schematic families (light academic textbook palette) */
   --fam-embedding-fill: #fdf2f4;
@@ -60,11 +73,24 @@
   --bg-chrome: #161b22;
   --bg-surface: #161b22;
   --bg-subtle: #21262d;
+  --bg-hover: #292f38;
   --border-hairline: #2d333b;
   --border-strong: #444c56;
   --ink-primary: #e6edf3;
   --ink-secondary: #adbac7;
   --ink-muted: #768390;
+  --accent: #e6edf3;
+  --accent-fg: #0d1117;
+  --accent-blue: #60a5fa;
+  --accent-blue-soft: #162b4d;
+  --accent-teal: #2dd4bf;
+  --accent-amber: #fbbf24;
+  --accent-amber-soft: #2f1e0e;
+  --accent-purple: #a78bfa;
+  --accent-cyan: #22d3ee;
+  --focus-ring: #60a5fa;
+  --scrollbar-thumb: rgba(139, 148, 158, 0.28);
+  --scrollbar-thumb-hover: rgba(139, 148, 158, 0.48);
 
   --fam-embedding-fill: #2d1420;
   --fam-embedding-stroke: #f472b6;
@@ -133,6 +159,67 @@ body,
 
 .font-mono-code {
   font-family: 'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+::selection {
+  background: rgba(37, 99, 235, 0.18);
+  color: inherit;
+}
+
+:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
+}
+
+/* Subtle engineered scrollbars */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--scrollbar-thumb) transparent;
+}
+
+*::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+*::-webkit-scrollbar-thumb {
+  background: var(--scrollbar-thumb);
+  border-radius: 999px;
+}
+
+*::-webkit-scrollbar-thumb:hover {
+  background: var(--scrollbar-thumb-hover);
+}
+
+/* Remove ugly browser number spinners on compact numeric inputs */
+input[type='number']::-webkit-outer-spin-button,
+input[type='number']::-webkit-inner-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+
+input[type='number'] {
+  -moz-appearance: textfield;
+}
+
+/* Subtle engineering dot grid for the X-Ray canvas */
+.xray-canvas-bg {
+  background-color: var(--bg-canvas);
+  background-image: radial-gradient(circle, rgba(148, 163, 184, 0.22) 1px, transparent 1px);
+  background-size: 20px 20px;
+}
+
+.dark .xray-canvas-bg {
+  background-image: radial-gradient(circle, rgba(139, 148, 158, 0.14) 1px, transparent 1px);
 }
 
 /* SVG schematic typography & smooth transitions */
