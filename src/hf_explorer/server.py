@@ -25,15 +25,22 @@ from .cache import (
     RecentModelSummary,
 )
 from .perf import (
+    PERF_CACHE_DIR,
     EvalResult,
     HardwareSpec,
     ParallelConfig,
+    PerfCache,
+    PerfCacheStats,
     SweepResult,
     SweepSpec,
     WorkloadPoint,
-    evaluate_model_ir,
+    compile_cell,
+    evaluate_cell,
+    lift_model_ir,
     list_engines,
     list_hardware,
+    load_engine_policy,
+    load_hardware,
     run_sweep,
 )
 from .progress import ProgressEvent, TraceCancelledError
@@ -153,6 +160,12 @@ def create_app(
         st_cache_dir = None
 
     cache = IRCache(maxsize=16, cache_dir=cache_dir, safetensors_cache_dir=st_cache_dir)
+    perf_cache_dir: Path | None = (
+        PERF_CACHE_DIR
+        if cache_dir == IR_CACHE_DIR
+        else (cache_dir.parent / "perf-cache" if cache_dir is not None else None)
+    )
+    perf_cache = PerfCache(cache_dir=perf_cache_dir)
 
     @app.get("/api/health")
     def health() -> dict[str, str]:
@@ -205,16 +218,36 @@ def create_app(
         cache.put((norm_target, norm_rev, 1, 16, fetch_safetensors_meta), ir)
         return ir
 
+    @app.get("/api/perf/cache", response_model=PerfCacheStats)
+    def get_perf_cache() -> PerfCacheStats:
+        return perf_cache.stats()
+
+    @app.delete("/api/perf/cache", response_model=PerfCacheStats)
+    def delete_perf_cache() -> PerfCacheStats:
+        return perf_cache.clear()
+
     @app.post("/api/perf/evaluate", response_model=EvalResult)
     def post_perf_evaluate(req: PerfEvaluateRequest) -> EvalResult:
         ir = _get_or_trace_cached_ir(req.target, req.revision, req.fetch_safetensors_meta)
         try:
-            return evaluate_model_ir(
-                ir,
-                req.hardware_id,
-                req.workload,
+            pkey = PerfCache.program_key(
+                ir.model.id, req.revision, ir.model.total_weight_bytes, ir.schema_version
+            )
+            prog = perf_cache.get_program(pkey)
+            if prog is None:
+                prog = lift_model_ir(ir)
+                perf_cache.put_program(pkey, prog)
+            cell = compile_cell(
+                prog,
+                phase=req.workload.phase,
                 engine=req.engine,
                 parallel=req.parallel,
+                keep_eager_program=req.include_fusion_delta,
+            )
+            return evaluate_cell(
+                cell,
+                req.hardware_id,
+                req.workload,
                 cost_model=req.cost_model,
                 include_fusion_delta=req.include_fusion_delta,
             )
@@ -222,10 +255,26 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(exc))
 
     @app.post("/api/perf/sweep", response_model=SweepResult)
-    def post_perf_sweep(req: PerfSweepRequest) -> SweepResult:
+    def post_perf_sweep(req: PerfSweepRequest, bypass_cache: bool = Query(default=False)) -> SweepResult:
         ir = _get_or_trace_cached_ir(req.target, req.revision, req.fetch_safetensors_meta)
         try:
-            return run_sweep(ir, req.spec)
+            pkey = PerfCache.program_key(
+                ir.model.id, req.revision, ir.model.total_weight_bytes, ir.schema_version
+            )
+            prog = perf_cache.get_program(pkey)
+            if prog is None:
+                prog = lift_model_ir(ir)
+                perf_cache.put_program(pkey, prog)
+            hw_specs = [load_hardware(hid) for hid in req.spec.hardware_ids]
+            policy = load_engine_policy(req.spec.engine)
+            skey = PerfCache.sweep_key(pkey, req.spec, hw_specs, policy)
+            if not bypass_cache:
+                cached_sweep = perf_cache.get_sweep(skey)
+                if cached_sweep is not None:
+                    return cached_sweep
+            result = run_sweep(prog, req.spec, hardware_specs=hw_specs, engine_policy=policy)
+            perf_cache.put_sweep(skey, result)
+            return result
         except (KeyError, ValueError, TypeError) as exc:
             raise HTTPException(status_code=400, detail=str(exc))
 

@@ -64,3 +64,34 @@ def test_perf_api_hardware_evaluate_and_sweep(tmp_path: Path) -> None:
     assert len(sw["points"]) > 4
     assert len(sw["pareto_ids"]) >= 2
     assert len(sw["pruned"]) >= 2
+
+    # 4. Separate PerfCache populated without touching IRCache, and independently purgeable
+    stats = client.get("/api/perf/cache").json()
+    assert stats["program_entries"] >= 1
+    assert stats["sweep_disk_entries"] >= 1
+
+    # Second identical sweep hits PerfCache cleanly
+    sw2 = client.post(
+        "/api/perf/sweep",
+        json={
+            "target": "deepseek-v3",
+            "fetch_safetensors_meta": False,
+            "spec": {
+                "hardware_ids": ["b200", "mi355x"],
+                "engine": "vllm",
+                "phase": "decode",
+                "gpus": [1, 4, 8],
+                "strategies": ["tp", "dp_ep"],
+                "batches": [8, 32, "max"],
+                "kv_lens": [4096],
+            },
+        },
+    )
+    assert sw2.status_code == 200
+    assert sw2.json()["pareto_ids"] == sw["pareto_ids"]
+
+    cleared = client.delete("/api/perf/cache")
+    assert cleared.status_code == 200
+    assert client.get("/api/perf/cache").json()["sweep_disk_entries"] == 0
+    # IRCache remains intact after perf cache purge
+    assert client.get("/api/cache").json()["ir_entries"] >= 1

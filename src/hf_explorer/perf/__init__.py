@@ -5,6 +5,7 @@ Law 2 (docs/architecture-principles.md):
 - Shared by Python SDK, CLI, YAML experiment runner, and FastAPI web backend.
 """
 
+from .cache import PERF_CACHE_DIR, PerfCache, PerfCacheStats
 from .capacity import MemoryBreakdown, evaluate_capacity
 from .comm import AlphaBetaCommPricer
 from .cost_model import (
@@ -79,6 +80,7 @@ from .pareto import (
 from .sweep import StrategyFamily, SweepResult, SweepSpec, run_sweep
 
 __all__ = [
+    "PERF_CACHE_DIR",
     "AlphaBetaCommPricer",
     "AxisTerm",
     "CacheContract",
@@ -104,6 +106,8 @@ __all__ = [
     "OpCostModel",
     "ParallelConfig",
     "ParallelismCompiler",
+    "PerfCache",
+    "PerfCacheStats",
     "PrunedCell",
     "Refusal",
     "SerialStepScheduler",

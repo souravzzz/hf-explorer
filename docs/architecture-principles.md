@@ -70,6 +70,14 @@ Every performance pass must be guarded by automated invariants in `pytest`:
 - **Perturbation (Class C)**: Doubling `B → 2B` doubles linear/attention FLOPs exactly `2×`; sliding-window KV bytes cap cleanly at `kv_window_size`; SSM/DeltaNet state bytes stay invariant to `kv_len`; increasing `TP` reduces per-rank weights monotonically while adding expected collective volume; `S_prefix → S_in` reduces prefill compute monotonically.
 - **Formula-Number Identity**: Display formula strings and evaluated numbers must come from the same calculation record so tooltips can never drift from displayed values.
 
+### Law 11 — Separate Trace Cache (`IRCache`) vs. Content-Addressed Perf Cache (`PerfCache`)
+- **Never couple perf sweeps into model import/trace.** Tracing (`ModelIR`, Layer 0) is HW/engine-invariant and persisted in `~/.cache/hf-explorer/ir-cache/`.
+- **Keep `PerfCache` strictly separate (`~/.cache/hf-explorer/perf-cache/`):**
+  - Caches lifted `ExecutionProgram`s in memory and compact `SweepResult` JSONs on disk (never giant per-op tables for every sweep point; full single-point `EvalResult` computes in milliseconds on demand).
+  - Keys hash `(ir_identity, perf_schema_rev, hw_yamls_json, engine_policy_json, sweep_spec_json)` so editing `b200.yaml` or `vllm.yaml` auto-invalidates stale sweeps with 100% determinism and reproducibility.
+  - Exposes independent purge (`DELETE /api/perf/cache`) and `?bypass_cache=true` re-eval without touching traced `ModelIR`s or safetensors headers.
+  - Durable what-if analyses are saved as diffable **YAML Experiment Specs** (`hf-explorer run exp.yaml`), while interactive browser sessions persist via URL params + pinned local configs.
+
 ---
 
 ## 2. High-Leverage Techniques Borrowed from HuggingArch
