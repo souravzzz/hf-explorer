@@ -1,11 +1,19 @@
-"""Single-cell compilation & single-point analytical performance evaluation."""
+"""Cell compilation & single-point analytical performance evaluation.
+
+Pass order (Law 4, docs/architecture-principles.md):
+  ModelIR -> lift_model_ir -> ParallelismCompiler (comm insertion) -> apply_fusion -> CellPlan
+  CellPlan + WorkloadPoint -> evaluate_capacity + OpCostModel + StepScheduler -> EvalResult
+"""
 
 from __future__ import annotations
+
+from typing import Literal
 
 from pydantic import BaseModel, Field
 
 from ..schema import ModelIR
 from .capacity import MemoryBreakdown, evaluate_capacity
+from .comm import AlphaBetaCommPricer
 from .cost_model import (
     CommPricer,
     OpCostModel,
@@ -21,6 +29,7 @@ from .fusion import apply_fusion
 from .hardware import HardwareSpec, load_hardware
 from .ir import ExecutionProgram, FusionRecord, Refusal, ShardAssignment, WorkloadPoint
 from .lifter import lift_model_ir
+from .parallel import ParallelConfig, ParallelismCompiler, StrategyRuleCompiler
 
 
 class FusionDelta(BaseModel):
@@ -41,6 +50,20 @@ class FusionDelta(BaseModel):
     rules_applied: dict[str, int] = Field(default_factory=dict)
 
 
+class CellPlan(BaseModel):
+    """Compiled deployment cell (lowered once; evaluated across many WorkloadPoints)."""
+
+    program: ExecutionProgram
+    eager_program: ExecutionProgram | None = None
+    engine: str
+    phase: Literal["prefill", "decode"]
+    parallel: ParallelConfig
+    shard_plan: dict[str, ShardAssignment] = Field(default_factory=dict)
+    pp_stage_map: dict[int, list[str]] = Field(default_factory=dict)
+    fusions: list[FusionRecord] = Field(default_factory=list)
+    refusal: Refusal | None = None
+
+
 class EvalResult(BaseModel):
     """Complete single-point analytical performance projection."""
 
@@ -52,6 +75,8 @@ class EvalResult(BaseModel):
     hardware_name: str
     engine: str = "vllm"
     cost_model: str = "sol_roofline"
+    parallel: ParallelConfig = Field(default_factory=ParallelConfig)
+    strategy_label: str = "1x"
     total_gpus: int = 1
     workload: WorkloadPoint
     capacity: MemoryBreakdown
@@ -64,18 +89,60 @@ class EvalResult(BaseModel):
     warnings: list[str] = Field(default_factory=list)
 
 
+def compile_cell(
+    base_program: ExecutionProgram,
+    *,
+    phase: Literal["prefill", "decode"] = "decode",
+    engine: str | EnginePolicy = "vllm",
+    parallel: ParallelConfig | None = None,
+    parallel_compiler: ParallelismCompiler | None = None,
+    keep_eager_program: bool = False,
+) -> CellPlan:
+    """Lower ExecutionProgram once for a `(model, phase, engine, parallel)` deployment cell."""
+    pc = parallel if parallel is not None else ParallelConfig()
+    policy = load_engine_policy(engine) if isinstance(engine, str) else engine
+    compiler = parallel_compiler if parallel_compiler is not None else StrategyRuleCompiler()
+
+    # Pass 1: Parallelism & Collective Insertion (runs BEFORE fusion!)
+    dist = compiler.compile(base_program, pc, policy)
+    if dist.refusal is not None:
+        return CellPlan(
+            program=dist.program,
+            eager_program=dist.program if keep_eager_program else None,
+            engine=policy.engine,
+            phase=phase,
+            parallel=pc,
+            shard_plan=dist.shard_plan,
+            pp_stage_map=dist.pp_stage_map,
+            fusions=[],
+            refusal=dist.refusal,
+        )
+
+    # Pass 2: Engine Fusion (absorbs AllReduce+Add+RMSNorm, FlashAttn, MLA decode, QKV, Gate+Up, SiLU+Mul)
+    fused_prog, fusions = apply_fusion(dist.program, policy, phase=phase)
+    return CellPlan(
+        program=fused_prog,
+        eager_program=dist.program if keep_eager_program else None,
+        engine=policy.engine,
+        phase=phase,
+        parallel=pc,
+        shard_plan=dist.shard_plan,
+        pp_stage_map=dist.pp_stage_map,
+        fusions=fusions,
+        refusal=None,
+    )
+
+
 def evaluate_program(
     program: ExecutionProgram,
     hw: HardwareSpec | str,
     workload: WorkloadPoint,
     *,
-    engine: str = "eager",
+    engine: str = "vllm",
+    parallel: ParallelConfig | None = None,
     cost_model: str | OpCostModel = "sol_roofline",
     scheduler: StepScheduler | None = None,
     comm_pricer: CommPricer | None = None,
-    total_gpus: int = 1,
-    dp_attn: int = 1,
-    dp_replicas: int = 1,
     pp_stage_map: dict[int, list[str]] | None = None,
     shard_plan: dict[str, ShardAssignment] | None = None,
     fusions: list[FusionRecord] | None = None,
@@ -83,16 +150,18 @@ def evaluate_program(
     upstream_refusal: Refusal | None = None,
 ) -> EvalResult:
     """Evaluate a lowered ExecutionProgram at a concrete WorkloadPoint."""
+    pc = parallel if parallel is not None else ParallelConfig()
     hw_spec = load_hardware(hw) if isinstance(hw, str) else hw
     model_impl = resolve_cost_model(cost_model)
     sched_impl = scheduler if scheduler is not None else SerialStepScheduler()
+    comm_impl = comm_pricer if comm_pricer is not None else AlphaBetaCommPricer()
 
     capacity, cap_refusal = evaluate_capacity(
         program,
         hw_spec,
         workload,
-        dp_attn=dp_attn,
-        dp_replicas=dp_replicas,
+        dp_attn=pc.dp_attn,
+        dp_replicas=pc.dp_replicas,
         pp_stage_map=pp_stage_map,
     )
     refusal = upstream_refusal or cap_refusal
@@ -101,10 +170,15 @@ def evaluate_program(
     step: StepSummary | None = None
     if refusal is None:
         stages = [
-            price_stage(s, workload, hw_spec, model_impl, comm_pricer=comm_pricer)
+            price_stage(s, workload, hw_spec, model_impl, comm_pricer=comm_impl)
             for s in program.stages
         ]
-        step = sched_impl.schedule(stages, workload, total_gpus=total_gpus, dp_replicas=dp_replicas)
+        step = sched_impl.schedule(
+            stages,
+            workload,
+            total_gpus=pc.total_gpus,
+            dp_replicas=pc.dp_replicas,
+        )
 
     return EvalResult(
         model_id=program.model_id,
@@ -115,7 +189,9 @@ def evaluate_program(
         hardware_name=hw_spec.display_name,
         engine=engine,
         cost_model=model_impl.name,
-        total_gpus=total_gpus,
+        parallel=pc,
+        strategy_label=pc.strategy_label,
+        total_gpus=pc.total_gpus,
         workload=workload,
         capacity=capacity,
         step=step,
@@ -162,38 +238,77 @@ def compute_fusion_delta(
     )
 
 
+def evaluate_cell(
+    cell: CellPlan,
+    hw: HardwareSpec | str,
+    workload: WorkloadPoint,
+    *,
+    cost_model: str | OpCostModel = "sol_roofline",
+    scheduler: StepScheduler | None = None,
+    comm_pricer: CommPricer | None = None,
+    include_fusion_delta: bool = False,
+) -> EvalResult:
+    """Fast point evaluation against a pre-compiled CellPlan."""
+    res = evaluate_program(
+        cell.program,
+        hw,
+        workload,
+        engine=cell.engine,
+        parallel=cell.parallel,
+        cost_model=cost_model,
+        scheduler=scheduler,
+        comm_pricer=comm_pricer,
+        pp_stage_map=cell.pp_stage_map,
+        shard_plan=cell.shard_plan,
+        fusions=cell.fusions,
+        upstream_refusal=cell.refusal,
+    )
+    if include_fusion_delta and cell.eager_program is not None and cell.engine != "eager" and cell.refusal is None:
+        eager_res = evaluate_program(
+            cell.eager_program,
+            hw,
+            workload,
+            engine="eager",
+            parallel=cell.parallel,
+            cost_model=cost_model,
+            scheduler=scheduler,
+            comm_pricer=comm_pricer,
+            pp_stage_map=cell.pp_stage_map,
+            shard_plan=cell.shard_plan,
+        )
+        res = res.model_copy(update={"fusion_delta": compute_fusion_delta(eager_res, res)})
+    return res
+
+
 def evaluate_model_ir(
     ir: ModelIR,
     hw: HardwareSpec | str,
     workload: WorkloadPoint,
     *,
     engine: str | EnginePolicy = "vllm",
+    parallel: ParallelConfig | None = None,
+    parallel_compiler: ParallelismCompiler | None = None,
     cost_model: str | OpCostModel = "sol_roofline",
     scheduler: StepScheduler | None = None,
+    comm_pricer: CommPricer | None = None,
     include_fusion_delta: bool = False,
 ) -> EvalResult:
-    """Lift ModelIR, apply engine fusion policy, and evaluate a single-GPU SoL projection."""
+    """End-to-end single-point projection from immutable ModelIR."""
     base_program = lift_model_ir(ir)
-    policy = load_engine_policy(engine) if isinstance(engine, str) else engine
-    fused_program, fusions = apply_fusion(base_program, policy, phase=workload.phase)
-
-    fused_res = evaluate_program(
-        fused_program,
+    cell = compile_cell(
+        base_program,
+        phase=workload.phase,
+        engine=engine,
+        parallel=parallel,
+        parallel_compiler=parallel_compiler,
+        keep_eager_program=include_fusion_delta,
+    )
+    return evaluate_cell(
+        cell,
         hw,
         workload,
-        engine=policy.engine,
         cost_model=cost_model,
         scheduler=scheduler,
-        fusions=fusions,
+        comm_pricer=comm_pricer,
+        include_fusion_delta=include_fusion_delta,
     )
-    if include_fusion_delta and policy.engine != "eager":
-        eager_res = evaluate_program(
-            base_program,
-            hw,
-            workload,
-            engine="eager",
-            cost_model=cost_model,
-            scheduler=scheduler,
-        )
-        fused_res = fused_res.model_copy(update={"fusion_delta": compute_fusion_delta(eager_res, fused_res)})
-    return fused_res

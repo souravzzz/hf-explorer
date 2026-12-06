@@ -6,6 +6,7 @@ Law 2 (docs/architecture-principles.md):
 """
 
 from .capacity import MemoryBreakdown, evaluate_capacity
+from .comm import AlphaBetaCommPricer
 from .cost_model import (
     CommPricer,
     OpCost,
@@ -25,9 +26,12 @@ from .engine_policy import (
     load_engine_policy,
 )
 from .evaluator import (
+    CellPlan,
     EvalResult,
     FusionDelta,
+    compile_cell,
     compute_fusion_delta,
+    evaluate_cell,
     evaluate_model_ir,
     evaluate_program,
 )
@@ -50,12 +54,21 @@ from .ir import (
     peak_dtype_key,
 )
 from .lifter import lift_model_ir
+from .parallel import (
+    DistributedProgram,
+    ParallelConfig,
+    ParallelismCompiler,
+    StrategyRuleCompiler,
+)
 
 __all__ = [
+    "AlphaBetaCommPricer",
     "AxisTerm",
     "CacheContract",
+    "CellPlan",
     "CommPricer",
     "CommSpec",
+    "DistributedProgram",
     "EnginePolicy",
     "EvalResult",
     "ExecOp",
@@ -67,6 +80,8 @@ __all__ = [
     "MemoryBreakdown",
     "OpCost",
     "OpCostModel",
+    "ParallelConfig",
+    "ParallelismCompiler",
     "Refusal",
     "SerialStepScheduler",
     "ShardAssignment",
@@ -76,13 +91,16 @@ __all__ = [
     "StageCost",
     "StepScheduler",
     "StepSummary",
+    "StrategyRuleCompiler",
     "TensorDesc",
     "WeightRef",
     "WorkloadPoint",
     "apply_fusion",
+    "compile_cell",
     "compute_fusion_delta",
     "dtype_bytes",
     "evaluate_capacity",
+    "evaluate_cell",
     "evaluate_model_ir",
     "evaluate_program",
     "lift_model_ir",

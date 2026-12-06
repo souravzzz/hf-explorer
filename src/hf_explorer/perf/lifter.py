@@ -965,6 +965,35 @@ class _LifterState:
                 f"Captured {len(stray_params)} auxiliary parameter(s) in {stage_prefix} for weight conservation."
             )
 
+        # Canonicalize intra-layer execution order so residual adds sit between
+        # attention/SSM -> ffn_norm and after FFN/MoE (ModelIR lists module children
+        # before bare op children), and gate_mul sits right after ffn_act before down_proj.
+        if in_layer and ops:
+            res_adds = [o for o in ops if o.role == "residual_add"]
+            non_res = [o for o in ops if o.role != "residual_add"]
+            # Reorder ffn_gate_mul directly after ffn_act if present
+            reordered: list[ExecOp] = []
+            pending_mul: list[ExecOp] = [o for o in non_res if o.role == "ffn_gate_mul"]
+            for o in non_res:
+                if o.role == "ffn_gate_mul":
+                    continue
+                reordered.append(o)
+                if o.role == "ffn_act" and pending_mul:
+                    reordered.append(pending_mul.pop(0))
+            reordered.extend(pending_mul)
+
+            # Place first residual_add immediately before ffn_norm (after attention/ssm),
+            # and remaining residual_add(s) at the tail of the layer (after FFN/MoE).
+            final_ops: list[ExecOp] = []
+            placed_first_res = False
+            for o in reordered:
+                if o.role == "ffn_norm" and res_adds and not placed_first_res:
+                    final_ops.append(res_adds.pop(0))
+                    placed_first_res = True
+                final_ops.append(o)
+            final_ops.extend(res_adds)
+            ops = final_ops
+
         return ops
 
 

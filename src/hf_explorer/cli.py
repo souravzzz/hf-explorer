@@ -13,6 +13,7 @@ import uvicorn
 
 from .cache import IRCache
 from .perf import (
+    ParallelConfig,
     WorkloadPoint,
     evaluate_model_ir,
     list_hardware,
@@ -135,6 +136,18 @@ def hardware_cmd() -> None:
 @click.argument("model")
 @click.option("--hw", default="b200", show_default=True, help="Hardware ID (b200, mi355x) or YAML path.")
 @click.option("--engine", default="vllm", show_default=True, help="Runtime engine policy (vllm, eager, or YAML path).")
+@click.option("--tp", default=1, show_default=True, type=int, help="Tensor parallel degree (attn & dense FFN).")
+@click.option("--tp-moe", default=None, type=int, help="Expert tensor parallel degree (defaults to 1 if --ep>1 else --tp).")
+@click.option("--ep", default=1, show_default=True, type=int, help="Expert parallel degree (MoE models).")
+@click.option("--dp-attn", default=1, show_default=True, type=int, help="Attention data parallel degree (WideEP).")
+@click.option("--pp", default=1, show_default=True, type=int, help="Pipeline parallel stages.")
+@click.option("--dp", default=1, show_default=True, type=int, help="Independent full-model DP replicas.")
+@click.option("--sp", is_flag=True, help="Enable Megatron sequence parallelism on TP residual stream.")
+@click.option(
+    "--shard-override",
+    multiple=True,
+    help="Per-role sharding override 'role=rule', e.g. 'attn_indexer=col_parallel(tp_attn)'.",
+)
 @click.option("--compare-eager", is_flag=True, help="Show exact Eager vs Engine fusion savings delta.")
 @click.option("--mode", type=click.Choice(["prefill", "decode"]), default="decode", show_default=True)
 @click.option("-B", "--batch", default=1, show_default=True, type=int, help="Batch size.")
@@ -151,6 +164,14 @@ def perf_cmd(
     model: str,
     hw: str,
     engine: str,
+    tp: int,
+    tp_moe: int | None,
+    ep: int,
+    dp_attn: int,
+    pp: int,
+    dp: int,
+    sp: bool,
+    shard_override: tuple[str, ...],
     compare_eager: bool,
     mode: str,
     batch: int,
@@ -189,11 +210,31 @@ def perf_cmd(
         prefix_len=prefix,
         kv_dtype=kv_dtype,
     )
+    overrides: dict[str, str] = {}
+    for item in shard_override:
+        if "=" not in item:
+            raise click.BadParameter(f"Expected 'role=rule', got '{item}'")
+        k, v = item.split("=", 1)
+        overrides[k.strip()] = v.strip()
+
+    eff_tp_moe = tp_moe if tp_moe is not None else (1 if ep > 1 else tp)
+    parallel = ParallelConfig(
+        tp_attn=tp,
+        tp_ffn=tp,
+        tp_moe=eff_tp_moe,
+        ep=ep,
+        dp_attn=dp_attn,
+        pp=pp,
+        dp_replicas=dp,
+        sequence_parallel=sp,
+        shard_overrides=overrides,
+    )
     res = evaluate_model_ir(
         ir,
         hw_spec,
         point,
         engine=engine,
+        parallel=parallel,
         cost_model=cost_model,
         include_fusion_delta=compare_eager,
     )
@@ -203,8 +244,8 @@ def perf_cmd(
         return
 
     click.echo(
-        f"{res.display_name} ({res.model_type}) on {res.hardware_name} | "
-        f"engine={res.engine} cost_model={res.cost_model} | "
+        f"{res.display_name} ({res.model_type}) on {res.total_gpus}x {res.hardware_name} "
+        f"[{res.strategy_label}] | engine={res.engine} cost_model={res.cost_model} | "
         f"{mode} B={batch} S={seq} KV={kv}" + (f" prefix={prefix}" if prefix else "")
     )
     cap = res.capacity

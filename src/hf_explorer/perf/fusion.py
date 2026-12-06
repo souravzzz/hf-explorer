@@ -231,6 +231,72 @@ def _apply_sequence_fusion(
             out_ops.append(ops[i])
             i += 1
 
+    # Cross-layer wrap-around seam for repeated decoder layers:
+    # tail [comm, residual_add] or [residual_add] fuses into next layer's head [norm]
+    if (
+        stage.repeat_count >= 2
+        and len(out_ops) >= n
+        and pat[-1] == "norm"
+        and _matches_role_token(out_ops[0], pat[-1])
+        and all(_matches_role_token(out_ops[-(n - 1) + j], pat[j]) for j in range(n - 1))
+    ):
+        tail_seg = out_ops[-(n - 1) :]
+        head_norm = out_ops[0]
+        seg = [*tail_seg, head_norm]
+        match_idx += 1
+        fused_id = f"{stage.stage_id}.fused.{rule.name}_seam"
+        absorbed_ids = tuple(op.exec_op_id for op in seg)
+        all_origins = tuple(dict.fromkeys(oid for op in seg for oid in op.origin_node_ids))
+        all_weights = tuple(w for op in seg for w in op.weights)
+        comm_op = next((op for op in seg if op.comm is not None), None)
+        boundary_in = tail_seg[0].inputs if tail_seg[0].inputs else head_norm.inputs
+        boundary_out = head_norm.outputs
+        if comm_op is not None:
+            seam_op = ExecOp(
+                exec_op_id=fused_id,
+                display_label="AllReduce + Add + RMSNorm (Seam)",
+                origin_node_ids=all_origins,
+                kind="comm",
+                role="comm",
+                inputs=boundary_in,
+                outputs=boundary_out,
+                weights=all_weights,
+                comm=comm_op.comm,
+                compute_dtype=head_norm.compute_dtype,
+                flops_per_token=sum(o.flops_per_token for o in seg),
+                batch_scale_den=head_norm.batch_scale_den,
+                copy_count=head_norm.copy_count,
+                fused_from=absorbed_ids,
+                fusion_rule=rule.name,
+            )
+        else:
+            seam_op = ExecOp(
+                exec_op_id=fused_id,
+                display_label="Add + RMSNorm (Seam)",
+                origin_node_ids=all_origins,
+                kind="norm",
+                role=head_norm.role,
+                inputs=boundary_in,
+                outputs=boundary_out,
+                weights=all_weights,
+                compute_dtype=head_norm.compute_dtype,
+                flops_per_token=sum(o.flops_per_token for o in seg),
+                batch_scale_den=head_norm.batch_scale_den,
+                copy_count=head_norm.copy_count,
+                fused_from=absorbed_ids,
+                fusion_rule=rule.name,
+            )
+        out_ops = [seam_op, *out_ops[1 : -(n - 1)]]
+        fusions.append(
+            FusionRecord(
+                fused_op_id=fused_id,
+                rule_name=rule.name,
+                absorbed_op_ids=absorbed_ids,
+                stage_id=stage.stage_id,
+                note=f"{rule.note} (cross-layer residual seam)",
+            )
+        )
+
     return stage.model_copy(update={"ops": out_ops})
 
 

@@ -193,13 +193,26 @@ class SimpleSolRoofline:
         )
         t_local = b_local * s_q
 
-        # 1. Collective communication ops
+        # 1. Collective communication ops (including comm-fused ops like allreduce_fused_rmsnorm)
         if op.kind == "comm" and op.comm is not None:
             pricer = comm_pricer.price_comm if comm_pricer is not None else _default_comm_price
             wire_b, t_comm_s, formula = pricer(op.comm, point, hw)
             t_comm_s *= op.copy_count
             wire_b *= op.copy_count
-            bound: BoundKind = "comm" if t_comm_s > 0.0 else "zero"
+            # If fused with norm/add, also account for boundary HBM traffic & norm weights
+            w_b = sum(w.local_total_bytes * op.copy_count for w in op.weights)
+            act_b = 0.0
+            for td in op.inputs:
+                act_b += td.eval_bytes(point, batch_scale_den=op.batch_scale_den)
+            for td in op.outputs:
+                act_b += td.eval_bytes(point, batch_scale_den=op.batch_scale_den)
+            act_b *= op.copy_count
+            hbm_b = w_b + act_b
+            t_mem_s = hbm_b / hw.hbm_bw_bytes_s if hbm_b > 0 else 0.0
+            t_tot = max(t_comm_s, t_mem_s)
+            bound: BoundKind = "zero"
+            if t_tot > 0.0:
+                bound = "comm" if t_comm_s >= t_mem_s else "memory"
             return OpCost(
                 exec_op_id=op.exec_op_id,
                 display_label=op.display_label,
@@ -207,9 +220,12 @@ class SimpleSolRoofline:
                 kind=op.kind,
                 role=op.role,
                 compute_dtype=op.comm.dtype,
+                weight_bytes=w_b,
+                act_io_bytes=act_b,
                 comm_bytes=wire_b,
+                t_memory_s=t_mem_s,
                 t_comm_s=t_comm_s,
-                t_total_s=t_comm_s,
+                t_total_s=t_tot,
                 bound_by=bound,
                 per_rank_shape=f"{op.comm.comm_op}(N={op.comm.group_size})",
                 formula=formula,
@@ -277,9 +293,10 @@ class SimpleSolRoofline:
                 row_bytes = local_w / rows
                 weight_bytes += min(local_w, t_local * row_bytes)
             elif w.expert_count > 1 and w.active_experts > 0:
-                # Routed MoE bank read scales with expected active distinct experts on this rank
-                routed_tokens = t_local * op.moe_token_scale * point.ep_load_factor
-                frac = _expected_active_moe_fraction(w.expert_count, w.active_experts, routed_tokens)
+                # Routed MoE bank read scales with expected active distinct experts hit by
+                # all tokens routed into the shared EP pool (`global_tokens = t_local * batch_scale_den`).
+                global_tokens = t_local * float(max(1, op.batch_scale_den)) * point.ep_load_factor
+                frac = _expected_active_moe_fraction(w.expert_count, w.active_experts, global_tokens)
                 weight_bytes += local_w * frac
             else:
                 weight_bytes += local_w
