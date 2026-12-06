@@ -40,6 +40,13 @@ from .schema import CheckpointSummary, DtypeSource, QuantAuxRole, QuantAuxTensor
 
 CACHE_DIR = Path.home() / ".cache" / "hf-explorer" / "safetensors-meta"
 
+
+def safetensors_cache_filename(repo_id: str, revision: str = "main") -> str:
+    """Return the local cache filename for a HF Hub repo's safetensors header metadata."""
+    safe_repo = repo_id.replace("/", "__")
+    safe_rev = revision.replace("/", "__")
+    return f"{safe_repo}__{safe_rev}.json"
+
 DTYPE_BYTES: dict[str, float] = {
     "F64": 8.0,
     "I64": 8.0,
@@ -1125,11 +1132,13 @@ def load_hub_checkpoint_metadata(
     use_cache: bool = True,
     on_progress: ProgressCallback | None = None,
     cancel_event: threading.Event | None = None,
+    cache_dir: Path | None = None,
 ) -> CheckpointMetadata:
     """Fetch safetensors index + JSON headers from HF Hub via HTTP Range requests."""
     check_cancelled(cancel_event)
-    cache_key = f"{repo_id.replace('/', '__')}__{revision}.json"
-    cache_path = CACHE_DIR / cache_key
+    target_cache_dir = cache_dir if cache_dir is not None else CACHE_DIR
+    cache_key = safetensors_cache_filename(repo_id, revision)
+    cache_path = target_cache_dir / cache_key
     if use_cache and cache_path.exists():
         try:
             cached = json.loads(cache_path.read_text(encoding="utf-8"))
@@ -1141,7 +1150,7 @@ def load_hub_checkpoint_metadata(
             meta.summary = CheckpointSummary(**cached["summary"])
             # If caller wants full coverage and cache only had a partial subset, re-probe missing shards
             unique_shards = set(meta.weight_map.values())
-            if max_shards_to_probe is not None or not unique_shards or unique_shards.issubset(meta.probed_shards):
+            if meta.tensors and (max_shards_to_probe is not None or not unique_shards or unique_shards.issubset(meta.probed_shards)):
                 n_shards = max(1, len(meta.probed_shards))
                 emit_progress(
                     on_progress,
@@ -1153,11 +1162,16 @@ def load_hub_checkpoint_metadata(
                 )
                 return meta
         except Exception:
-            pass
+            try:
+                cache_path.unlink(missing_ok=True)
+            except Exception:
+                pass
 
     meta = CheckpointMetadata()
     headers = build_hf_headers()
     total_size_hint = 0
+    had_error = False
+    expected_shards: set[str] = set()
 
     emit_progress(
         on_progress,
@@ -1186,6 +1200,7 @@ def load_hub_checkpoint_metadata(
                     if unique_shards and unique_shards[-1] not in shards_to_probe:
                         shards_to_probe.append(unique_shards[-1])
 
+                expected_shards = set(shards_to_probe)
                 total_shards = len(shards_to_probe)
                 emit_progress(
                     on_progress,
@@ -1246,6 +1261,7 @@ def load_hub_checkpoint_metadata(
                             raise
             else:
                 check_cancelled(cancel_event)
+                expected_shards = {"model.safetensors"}
                 emit_progress(
                     on_progress,
                     "safetensors",
@@ -1272,18 +1288,29 @@ def load_hub_checkpoint_metadata(
     except TraceCancelledError:
         raise
     except Exception:
-        pass
+        had_error = True
 
     meta.summary = _build_summary(
         meta.tensors, meta.weight_map, total_size_hint, f"hf://{repo_id}", quantization
     )
 
-    if use_cache and meta.summary.available:
+    all_expected_probed = bool(expected_shards) and expected_shards.issubset(meta.probed_shards)
+    if (
+        use_cache
+        and not had_error
+        and all_expected_probed
+        and bool(meta.tensors)
+        and meta.summary.available
+        and (cancel_event is None or not cancel_event.is_set())
+    ):
         try:
-            CACHE_DIR.mkdir(parents=True, exist_ok=True)
-            cache_path.write_text(
+            target_cache_dir.mkdir(parents=True, exist_ok=True)
+            tmp_path = cache_path.with_suffix(".json.tmp")
+            tmp_path.write_text(
                 json.dumps(
                     {
+                        "repo_id": repo_id,
+                        "revision": revision,
                         "summary": meta.summary.model_dump(),
                         "weight_map": meta.weight_map,
                         "probed_shards": sorted(meta.probed_shards),
@@ -1301,6 +1328,7 @@ def load_hub_checkpoint_metadata(
                 ),
                 encoding="utf-8",
             )
+            tmp_path.replace(cache_path)
         except Exception:
             pass
 

@@ -24,7 +24,20 @@ uv run hf-explorer presets
 
 # Export a model's Unified X-Ray JSON IR from the CLI
 uv run hf-explorer trace llama-3-8b -o llama3.json
+
+# Inspect or remove local IR trace & safetensors header caches (never touches ~/.cache/huggingface)
+uv run hf-explorer cache list
+uv run hf-explorer cache rm Qwen/Qwen3-30B-A3B
+uv run hf-explorer cache clear
 ```
+
+## Cache Management
+
+`hf-explorer` caches traced ModelIR JSON files (`~/.cache/hf-explorer/ir-cache/`) and probed safetensors HTTP headers (`~/.cache/hf-explorer/safetensors-meta/`), plus a browser `Recent & Disk-Cached` list. Partial/failed network header probes are never persisted, and upstream `~/.cache/huggingface/` is never modified.
+
+- **UI**: Click `×` on any pill in **Recent & Disk-Cached** to evict a single model, or click **Clear cache** (two-click confirm) to purge all `hf-explorer` traces, header caches, and browser recents.
+- **CLI**: `hf-explorer cache list`, `hf-explorer cache rm <target> [--revision REV]` (accepts preset IDs, `org/repo[@rev]`, HF URLs, or local paths), and `hf-explorer cache clear`.
+- **API**: `GET /api/cache` to inspect entries, `DELETE /api/cache?target=<target>[&revision=<rev>]` to remove one model, or `DELETE /api/cache` to purge all.
 
 ## Development
 

@@ -6,6 +6,7 @@ import {
   Globe,
   Search,
   ShieldCheck,
+  Trash2,
   X,
   Zap,
 } from 'lucide-react';
@@ -24,6 +25,8 @@ export interface ModelCatalogProps {
   transformersVersion: string;
   currentModelId: string | null;
   onSelectModel: (target: string, fetchSafetensors: boolean, revision?: string) => void;
+  onRemoveCachedModel?: (target: string, revision?: string) => void | Promise<void>;
+  onClearCache?: () => void | Promise<void>;
   onClose?: () => void;
 }
 
@@ -140,6 +143,8 @@ export const ModelCatalog: React.FC<ModelCatalogProps> = ({
   transformersVersion,
   currentModelId,
   onSelectModel,
+  onRemoveCachedModel,
+  onClearCache,
   onClose,
 }) => {
   const [query, setQuery] = useState('');
@@ -150,8 +155,16 @@ export const ModelCatalog: React.FC<ModelCatalogProps> = ({
   const [searching, setSearching] = useState(false);
   const [fetchSafetensors, setFetchSafetensors] = useState(true);
   const [cursorIndex, setCursorIndex] = useState<number>(-1);
+  const [confirmClear, setConfirmClear] = useState(false);
+  const [clearingCache, setClearingCache] = useState(false);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const rowRefs = useRef<Record<string, HTMLButtonElement | null>>({});
+
+  useEffect(() => {
+    if (!confirmClear) return;
+    const timer = window.setTimeout(() => setConfirmClear(false), 3500);
+    return () => window.clearTimeout(timer);
+  }, [confirmClear]);
 
   // Focus omni-input on mount
   useEffect(() => {
@@ -494,41 +507,89 @@ export const ModelCatalog: React.FC<ModelCatalogProps> = ({
                   <Clock className="w-3 h-3" />
                   Recent & Disk-Cached (Instant)
                 </div>
+                {onClearCache && (
+                  <button
+                    type="button"
+                    disabled={clearingCache}
+                    data-testid="clear-cache-btn"
+                    onClick={async () => {
+                      if (!confirmClear) {
+                        setConfirmClear(true);
+                        return;
+                      }
+                      setConfirmClear(false);
+                      setClearingCache(true);
+                      try {
+                        await onClearCache();
+                      } finally {
+                        setClearingCache(false);
+                      }
+                    }}
+                    className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-medium transition-colors ${
+                      confirmClear
+                        ? 'border border-red-500/40 bg-red-500/10 text-red-600 dark:text-red-400'
+                        : 'text-[var(--ink-muted)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]'
+                    }`}
+                    title="Purge hf-explorer IR traces, safetensors header cache, and recent list"
+                  >
+                    <Trash2 className="w-3 h-3" />
+                    {clearingCache
+                      ? 'Clearing…'
+                      : confirmClear
+                        ? 'Confirm clear cache?'
+                        : 'Clear cache'}
+                  </button>
+                )}
               </div>
               <div className="flex flex-wrap gap-1.5">
                 {filteredRecent.map((r) => {
                   const isActive = r.target === currentModelId;
                   return (
-                    <button
+                    <div
                       key={`${r.target}@${r.revision}`}
-                      type="button"
-                      onClick={() =>
-                        triggerSelect(
-                          r.target,
-                          r.source_kind === 'preset' ? false : r.fetch_safetensors_meta,
-                          r.revision
-                        )
-                      }
-                      className={`inline-flex items-center gap-2 px-2.5 py-1.5 rounded-md border text-left transition-colors ${
+                      className={`inline-flex items-stretch rounded-md border transition-colors overflow-hidden ${
                         isActive
                           ? 'border-[var(--lit-stroke)] bg-[var(--accent-amber-soft)]'
-                          : 'border-[var(--border-hairline)] bg-[var(--bg-surface)] hover:border-[var(--border-strong)] hover:bg-[var(--bg-chrome)]'
+                          : 'border-[var(--border-hairline)] bg-[var(--bg-surface)] hover:border-[var(--border-strong)]'
                       }`}
-                      title={`${r.target}${r.revision !== 'main' ? `@${r.revision}` : ''} · ${r.weight_dtype_summary || 'cached'}`}
                     >
-                      <Zap className="w-3 h-3 text-[var(--accent-teal)] shrink-0" />
-                      <span className="font-display font-medium text-xs text-[var(--ink-primary)] truncate max-w-[190px]">
-                        {r.display_name}
-                      </span>
-                      {r.total_params > 0 && (
-                        <span className="font-mono-code text-[10.5px] text-[var(--ink-muted)]">
-                          {formatCount(r.total_params)}
-                          {r.active_params > 0 && r.active_params < r.total_params * 0.9
-                            ? ` / ${formatCount(r.active_params)}`
-                            : ''}
+                      <button
+                        type="button"
+                        onClick={() =>
+                          triggerSelect(
+                            r.target,
+                            r.source_kind === 'preset' ? false : r.fetch_safetensors_meta,
+                            r.revision
+                          )
+                        }
+                        className="inline-flex items-center gap-2 px-2.5 py-1.5 text-left hover:bg-[var(--bg-chrome)] transition-colors"
+                        title={`${r.target}${r.revision !== 'main' ? `@${r.revision}` : ''} · ${r.weight_dtype_summary || 'cached'}`}
+                      >
+                        <Zap className="w-3 h-3 text-[var(--accent-teal)] shrink-0" />
+                        <span className="font-display font-medium text-xs text-[var(--ink-primary)] truncate max-w-[190px]">
+                          {r.display_name}
                         </span>
+                        {r.total_params > 0 && (
+                          <span className="font-mono-code text-[10.5px] text-[var(--ink-muted)]">
+                            {formatCount(r.total_params)}
+                            {r.active_params > 0 && r.active_params < r.total_params * 0.9
+                              ? ` / ${formatCount(r.active_params)}`
+                              : ''}
+                          </span>
+                        )}
+                      </button>
+                      {onRemoveCachedModel && (
+                        <button
+                          type="button"
+                          onClick={() => void onRemoveCachedModel(r.target, r.revision)}
+                          className="px-1.5 inline-flex items-center justify-center border-l border-[var(--border-hairline)] text-[var(--ink-muted)] hover:text-red-600 dark:hover:text-red-400 hover:bg-[var(--bg-hover)] transition-colors"
+                          title={`Remove ${r.display_name} from cache`}
+                          aria-label={`Remove ${r.display_name} from cache`}
+                        >
+                          <X className="w-3 h-3" />
+                        </button>
                       )}
-                    </button>
+                    </div>
                   );
                 })}
               </div>

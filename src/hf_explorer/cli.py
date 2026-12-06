@@ -10,9 +10,21 @@ from pathlib import Path
 import click
 import uvicorn
 
+from .cache import IRCache
 from .resolver import list_presets
 from .server import create_app
 from .tracer import trace_model
+
+
+def _format_bytes(n: int) -> str:
+    if n < 1024:
+        return f"{n} B"
+    val = float(n)
+    for unit in ("KB", "MB", "GB"):
+        val /= 1024.0
+        if val < 1024.0 or unit == "GB":
+            return f"{val:.1f} {unit}"
+    return f"{n} B"
 
 
 @click.group()
@@ -93,6 +105,64 @@ def presets_cmd() -> None:
             click.echo(
                 f"  {p.id:<20} {p.approx_params:<19} {p.precision:<12} {p.attention_kind:<26} {p.routing_summary}"
             )
+
+
+@main.group("cache")
+def cache_group() -> None:
+    """Inspect or remove hf-explorer's local IR and safetensors header caches."""
+
+
+@cache_group.command("list")
+def cache_list_cmd() -> None:
+    """List cached model traces and safetensors header metadata."""
+    summary = IRCache().list_entries()
+    if not summary.entries:
+        click.echo("hf-explorer cache is empty.")
+        return
+    click.echo(
+        f"Cached models ({summary.ir_entries} IR trace(s), "
+        f"{summary.safetensors_entries} header file(s), {_format_bytes(summary.total_bytes)} total):"
+    )
+    for e in summary.entries:
+        rev_suffix = f"@{e.revision}" if e.revision != "main" else ""
+        parts = []
+        if e.ir_count:
+            parts.append(f"IR×{e.ir_count}")
+        if e.safetensors_cached:
+            parts.append("headers")
+        kinds = "+".join(parts) or "-"
+        click.echo(
+            f"  {e.target + rev_suffix:<42} {e.source_kind:<7} {kinds:<14} {_format_bytes(e.total_bytes)}"
+        )
+
+
+@cache_group.command("rm")
+@click.argument("target")
+@click.option("--revision", default=None, help="Only remove a specific revision (default: all revisions for TARGET).")
+def cache_rm_cmd(target: str, revision: str | None) -> None:
+    """Remove cached IR traces and safetensors headers for TARGET."""
+    res = IRCache().remove(target, revision=revision)
+    total_removed = res.removed_ir + res.removed_safetensors
+    if total_removed == 0:
+        click.echo(f"No cached entries found for '{target}'" + (f" (revision: {revision})" if revision else "") + ".")
+        return
+    click.echo(
+        f"Removed {res.removed_ir} IR trace(s) and {res.removed_safetensors} header file(s) "
+        f"for '{target}' (freed {_format_bytes(res.freed_bytes)})."
+    )
+
+
+@cache_group.command("clear")
+def cache_clear_cmd() -> None:
+    """Purge all hf-explorer IR trace and safetensors header caches."""
+    res = IRCache().clear()
+    if res.removed_ir == 0 and res.removed_safetensors == 0 and res.freed_bytes == 0:
+        click.echo("hf-explorer cache is already empty.")
+        return
+    click.echo(
+        f"Cleared {res.removed_ir} IR trace(s) and {res.removed_safetensors} header file(s) "
+        f"(freed {_format_bytes(res.freed_bytes)})."
+    )
 
 
 if __name__ == "__main__":

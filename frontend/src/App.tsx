@@ -58,6 +58,27 @@ function saveLocalRecent(entry: RecentModelSummary): RecentModelSummary[] {
   return next;
 }
 
+function removeLocalRecent(target: string, revision = 'main'): RecentModelSummary[] {
+  const rev = (revision || 'main').trim() || 'main';
+  const next = readLocalRecent().filter(
+    (r) => !(r.target === target && (r.revision || 'main') === rev)
+  );
+  try {
+    window.localStorage.setItem(RECENT_STORAGE_KEY, JSON.stringify(next));
+  } catch {
+    // ignore
+  }
+  return next;
+}
+
+function clearLocalRecent(): void {
+  try {
+    window.localStorage.removeItem(RECENT_STORAGE_KEY);
+  } catch {
+    // ignore
+  }
+}
+
 function mergeRecentLists(
   serverList: RecentModelSummary[],
   localList: RecentModelSummary[]
@@ -171,6 +192,35 @@ export const App: React.FC = () => {
       return null;
     }
   }, []);
+
+  const handleRemoveCachedModel = useCallback(
+    async (target: string, revision = 'main') => {
+      const rev = (revision || 'main').trim() || 'main';
+      const params = new URLSearchParams({ target, revision: rev });
+      try {
+        await fetch(`/api/cache?${params.toString()}`, { method: 'DELETE' });
+      } catch {
+        // still clean up local recent entry even if request fails
+      }
+      removeLocalRecent(target, rev);
+      setRecentModels((prev) =>
+        prev.filter((r) => !(r.target === target && (r.revision || 'main') === rev))
+      );
+      await refreshCatalogMeta();
+    },
+    [refreshCatalogMeta]
+  );
+
+  const handleClearCache = useCallback(async () => {
+    try {
+      await fetch('/api/cache', { method: 'DELETE' });
+    } catch {
+      // ignore
+    }
+    clearLocalRecent();
+    setRecentModels([]);
+    await refreshCatalogMeta();
+  }, [refreshCatalogMeta]);
 
   const syncUrlParams = useCallback(
     (modelId: string | null, rev: string, wi: WhatIfState) => {
@@ -809,6 +859,8 @@ export const App: React.FC = () => {
             transformersVersion={transformersVersion}
             currentModelId={null}
             onSelectModel={loadModel}
+            onRemoveCachedModel={handleRemoveCachedModel}
+            onClearCache={handleClearCache}
           />
         )}
 
@@ -826,6 +878,8 @@ export const App: React.FC = () => {
         currentModelId={ir?.model.id ?? null}
         onClose={() => setPickerOpen(false)}
         onSelectModel={loadModel}
+        onRemoveCachedModel={handleRemoveCachedModel}
+        onClearCache={handleClearCache}
       />
     </div>
   );

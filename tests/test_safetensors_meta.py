@@ -6,11 +6,17 @@ import json
 import struct
 from pathlib import Path
 
+import pytest
+
+import hf_explorer.safetensors_meta as st_meta_mod
 from hf_explorer.safetensors_meta import (
     CheckpointMetadata,
+    TensorMeta,
+    load_hub_checkpoint_metadata,
     load_local_checkpoint_metadata,
     read_local_safetensors_header,
     resolve_param_storage,
+    safetensors_cache_filename,
 )
 
 
@@ -225,3 +231,89 @@ def test_kimi_compressed_tensors_int4_i32_8x_packed_mixed_precision(tmp_path: Pa
     assert cfg_only_attn.dtype_source == "config_dtype"
     assert cfg_only_attn.logical_dtype == "bfloat16"
     assert cfg_only_attn.pack_factor == 1
+
+
+def test_hub_header_cache_skips_partial_network_failure_and_caches_complete_fetch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    cache_dir = tmp_path / "safetensors-meta"
+
+    class _FakeResp:
+        def __init__(self, status_code: int, payload: dict):
+            self.status_code = status_code
+            self._payload = payload
+
+        def json(self) -> dict:
+            return self._payload
+
+    class _FakeClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def get(self, url: str, headers: dict | None = None):
+            return _FakeResp(
+                200,
+                {
+                    "metadata": {"total_size": 1024},
+                    "weight_map": {
+                        "layer0.weight": "model-00001-of-00002.safetensors",
+                        "layer1.weight": "model-00002-of-00002.safetensors",
+                    },
+                },
+            )
+
+    monkeypatch.setattr(st_meta_mod.httpx, "Client", _FakeClient)
+
+    # 1. Partial failure: shard 1 succeeds, shard 2 fails (returns {}) -> MUST NOT cache
+    def _partial_reader(repo_id: str, filename: str, revision: str = "main", client=None, timeout: float = 12.0):
+        if filename == "model-00001-of-00002.safetensors":
+            return {
+                "layer0.weight": TensorMeta(
+                    name="layer0.weight", dtype="BF16", shape=[16, 16], byte_size=512, shard=filename
+                )
+            }
+        return {}
+
+    monkeypatch.setattr(st_meta_mod, "read_remote_safetensors_header", _partial_reader)
+    partial_meta = load_hub_checkpoint_metadata(
+        "org/flaky-model", revision="refs/pr/7", use_cache=True, cache_dir=cache_dir
+    )
+    assert len(partial_meta.probed_shards) == 1
+    cache_fp = cache_dir / safetensors_cache_filename("org/flaky-model", "refs/pr/7")
+    assert not cache_fp.exists(), "Partial shard probe must not persist an incomplete cache file"
+
+    # 2. Complete fetch: both shards succeed -> atomically cached & reused on retry
+    def _complete_reader(repo_id: str, filename: str, revision: str = "main", client=None, timeout: float = 12.0):
+        tname = "layer0.weight" if "00001" in filename else "layer1.weight"
+        return {
+            tname: TensorMeta(name=tname, dtype="BF16", shape=[16, 16], byte_size=512, shard=filename)
+        }
+
+    monkeypatch.setattr(st_meta_mod, "read_remote_safetensors_header", _complete_reader)
+    full_meta = load_hub_checkpoint_metadata(
+        "org/flaky-model", revision="refs/pr/7", use_cache=True, cache_dir=cache_dir
+    )
+    assert full_meta.probed_shards == {
+        "model-00001-of-00002.safetensors",
+        "model-00002-of-00002.safetensors",
+    }
+    assert cache_fp.exists()
+    cached_json = json.loads(cache_fp.read_text(encoding="utf-8"))
+    assert cached_json["repo_id"] == "org/flaky-model"
+    assert cached_json["revision"] == "refs/pr/7"
+
+    # 3. Subsequent load hits cache without invoking HTTP client
+    def _boom(*args, **kwargs):
+        raise AssertionError("Should have served from local header cache")
+
+    monkeypatch.setattr(st_meta_mod.httpx, "Client", _boom)
+    hit_meta = load_hub_checkpoint_metadata(
+        "org/flaky-model", revision="refs/pr/7", use_cache=True, cache_dir=cache_dir
+    )
+    assert set(hit_meta.tensors.keys()) == {"layer0.weight", "layer1.weight"}

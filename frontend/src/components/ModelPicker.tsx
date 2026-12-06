@@ -10,6 +10,8 @@ interface ModelPickerProps {
   currentModelId: string | null;
   onClose: () => void;
   onSelectModel: (target: string, fetchSafetensors: boolean, revision?: string) => void;
+  onRemoveCachedModel?: (target: string, revision?: string) => void | Promise<void>;
+  onClearCache?: () => void | Promise<void>;
 }
 
 export const ModelPicker: React.FC<ModelPickerProps> = ({
@@ -20,6 +22,8 @@ export const ModelPicker: React.FC<ModelPickerProps> = ({
   currentModelId,
   onClose,
   onSelectModel,
+  onRemoveCachedModel,
+  onClearCache,
 }) => {
   useEffect(() => {
     if (!open) return;
@@ -45,6 +49,8 @@ export const ModelPicker: React.FC<ModelPickerProps> = ({
           transformersVersion={transformersVersion}
           currentModelId={currentModelId}
           onSelectModel={onSelectModel}
+          onRemoveCachedModel={onRemoveCachedModel}
+          onClearCache={onClearCache}
           onClose={onClose}
         />
       </div>
