@@ -14,10 +14,17 @@ import uvicorn
 from .cache import IRCache
 from .perf import (
     ParallelConfig,
+    SlaFilter,
+    StrategyFamily,
+    SweepSpec,
     WorkloadPoint,
     evaluate_model_ir,
     list_hardware,
+    load_experiment,
     load_hardware,
+    points_to_csv,
+    run_experiment_on_ir,
+    run_sweep,
 )
 from .resolver import list_presets, normalize_model_target
 from .server import create_app
@@ -306,6 +313,181 @@ def perf_cmd(
                         f"    {oc.role:<18} {oc.display_label:<22} "
                         f"{op_ms:>7.3f} ms ({op_pct:>4.1f}%) [{oc.bound_by:<7}] {oc.per_rank_shape}"
                     )
+
+
+def _load_or_trace_ir(
+    model: str,
+    revision: str = "main",
+    *,
+    fetch_safetensors_meta: bool = True,
+):
+    norm_target, norm_rev = normalize_model_target(model, revision)
+    cache = IRCache()
+    cache_key = (norm_target, norm_rev, 1, 16, fetch_safetensors_meta)
+    ir = cache.get(cache_key)
+    if ir is None:
+        ir = trace_model(
+            norm_target,
+            revision=norm_rev,
+            batch_size=1,
+            seq_len=16,
+            fetch_safetensors_meta=fetch_safetensors_meta,
+        )
+        cache.put(cache_key, ir)
+    return ir
+
+
+def _parse_int_csv(raw: str) -> list[int]:
+    return [int(x.strip()) for x in raw.split(",") if x.strip()]
+
+
+def _parse_batch_csv(raw: str) -> list[int | Literal["max"]]:
+    out: list[int | Literal["max"]] = []
+    for tok in raw.split(","):
+        s = tok.strip().lower()
+        if not s:
+            continue
+        if s == "max":
+            out.append("max")
+        else:
+            out.append(int(s))
+    return out
+
+
+def _print_sweep_table(res) -> None:
+    pareto_pts = [p for p in res.points if p.is_pareto]
+    click.echo(
+        f"{res.display_name} ({res.model_type}) | {res.phase} | engine={res.engine} | "
+        f"{res.cells_compiled} cells, {res.points_evaluated} pts evaluated in {res.elapsed_ms:.1f} ms | "
+        f"{len(pareto_pts)} Pareto / {len(res.points)} feasible / {len(res.pruned)} pruned"
+    )
+    click.echo(
+        f"\n{'HW':<10} {'Strategy':<14} {'GPUs':>4} {'Batch':>6} {'KV':>6} "
+        f"{'Lat(ms)':>9} {'tok/s/u':>9} {'tok/s/GPU':>10} {'HBM%':>6} {'Comm%':>6} {'Bound':<8}"
+    )
+    click.echo("-" * 102)
+    for p in sorted(pareto_pts, key=lambda x: (x.hardware_id, -x.tok_s_per_user)):
+        lat = p.tpot_ms if p.tpot_ms is not None else (p.ttft_ms or p.t_step_ms)
+        click.echo(
+            f"{p.hardware_id:<10} {p.strategy_label:<14} {p.total_gpus:>4} {p.batch_size:>6} {p.kv_len:>6} "
+            f"{lat:>9.2f} {p.tok_s_per_user:>9.1f} {p.tok_s_per_gpu:>10.1f} "
+            f"{p.memory_utilization_pct:>5.1f}% {p.comm_share_pct:>5.1f}% {p.dominant_bound:<8}"
+        )
+
+
+@main.command("sweep")
+@click.argument("model")
+@click.option("--hw", default="b200,mi355x", show_default=True, help="Comma-separated hardware IDs.")
+@click.option("--engine", default="vllm", show_default=True, help="Runtime engine policy.")
+@click.option("--mode", type=click.Choice(["prefill", "decode"]), default="decode", show_default=True)
+@click.option("--gpus", default="1,2,4,8,16", show_default=True, help="Comma-separated GPU counts.")
+@click.option("--strategies", default="tp,dp_ep,tp_ep", show_default=True, help="Comma-separated strategies (tp,dp_ep,tp_ep,pp).")
+@click.option("--batch", "batches_raw", default="1,8,16,32,64,128,max", show_default=True, help="Comma-separated batches (supports 'max').")
+@click.option("--seq", default="4096", show_default=True, help="Comma-separated seq_lens.")
+@click.option("--kv", default="4096", show_default=True, help="Comma-separated kv_lens.")
+@click.option("--prefix", default=0, show_default=True, type=int)
+@click.option("--kv-dtype", default=None, help="Optional KV cache dtype override.")
+@click.option("--max-tpot-ms", default=None, type=float, help="Optional TPOT SLA filter (ms).")
+@click.option("--max-ttft-ms", default=None, type=float, help="Optional TTFT SLA filter (ms).")
+@click.option("--cost-model", default="sol_roofline", show_default=True)
+@click.option("--format", "out_format", type=click.Choice(["table", "json", "csv"]), default="table", show_default=True)
+@click.option("-o", "--output", type=click.Path(path_type=Path), default=None, help="Write output to file.")
+@click.option("--pareto-only", is_flag=True, help="For CSV output, emit only Pareto-optimal rows.")
+@click.option("--revision", default="main", show_default=True)
+@click.option("--no-safetensors-meta", is_flag=True)
+def sweep_cmd(
+    model: str,
+    hw: str,
+    engine: str,
+    mode: str,
+    gpus: str,
+    strategies: str,
+    batches_raw: str,
+    seq: str,
+    kv: str,
+    prefix: int,
+    kv_dtype: str | None,
+    max_tpot_ms: float | None,
+    max_ttft_ms: float | None,
+    cost_model: str,
+    out_format: str,
+    output: Path | None,
+    pareto_only: bool,
+    revision: str,
+    no_safetensors_meta: bool,
+) -> None:
+    """Run a parallelism strategy sweep and compute the 2D Pareto frontier."""
+    ir = _load_or_trace_ir(model, revision, fetch_safetensors_meta=not no_safetensors_meta)
+    hw_ids = [x.strip() for x in hw.split(",") if x.strip()]
+    strat_list: list[StrategyFamily] = []
+    for tok in strategies.split(","):
+        s = tok.strip().lower()
+        if s == "tp":
+            strat_list.append("tp")
+        elif s == "dp_ep":
+            strat_list.append("dp_ep")
+        elif s == "tp_ep":
+            strat_list.append("tp_ep")
+        elif s == "pp":
+            strat_list.append("pp")
+        elif s:
+            raise click.BadParameter(f"Unknown strategy '{s}'. Choose from: tp, dp_ep, tp_ep, pp.")
+
+    sla = SlaFilter(max_tpot_ms=max_tpot_ms, max_ttft_ms=max_ttft_ms) if (max_tpot_ms or max_ttft_ms) else None
+    phase_lit: Literal["prefill", "decode"] = "prefill" if mode == "prefill" else "decode"
+    spec = SweepSpec(
+        hardware_ids=hw_ids,
+        engine=engine,
+        cost_model=cost_model,
+        phase=phase_lit,
+        gpus=_parse_int_csv(gpus),
+        strategies=strat_list,
+        batches=_parse_batch_csv(batches_raw),
+        seq_lens=_parse_int_csv(seq),
+        kv_lens=_parse_int_csv(kv),
+        prefix_len=prefix,
+        kv_dtype=kv_dtype,
+        sla=sla,
+    )
+    res = run_sweep(ir, spec)
+
+    if out_format == "json":
+        payload = res.model_dump_json(indent=2)
+        if output is not None:
+            output.write_text(payload, encoding="utf-8")
+            click.echo(f"Wrote {output} ({len(res.points)} points, {len(res.pareto_ids)} Pareto)")
+        else:
+            click.echo(payload)
+        return
+    if out_format == "csv":
+        payload = points_to_csv(res.points, pareto_only=pareto_only)
+        if output is not None:
+            output.write_text(payload, encoding="utf-8")
+            click.echo(f"Wrote {output}")
+        else:
+            click.echo(payload, nl=False)
+        return
+
+    _print_sweep_table(res)
+
+
+@main.command("run")
+@click.argument("experiment_yaml", type=click.Path(exists=True, path_type=Path))
+@click.option("--format", "out_format", type=click.Choice(["table", "json"]), default="table", show_default=True)
+def run_experiment_cmd(experiment_yaml: Path, out_format: str) -> None:
+    """Execute a declarative YAML experiment specification."""
+    spec = load_experiment(experiment_yaml)
+    ir = _load_or_trace_ir(
+        spec.model,
+        spec.revision,
+        fetch_safetensors_meta=spec.fetch_safetensors_meta,
+    )
+    res = run_experiment_on_ir(spec, ir, base_dir=experiment_yaml.parent)
+    if out_format == "json":
+        click.echo(res.model_dump_json(indent=2))
+        return
+    click.echo(f"Experiment: {spec.name}")
+    _print_sweep_table(res)
 
 
 @main.group("cache")

@@ -1,0 +1,20 @@
+name: deepseek_v3_b200_vs_mi355x_decode
+model: deepseek-v3
+engine: vllm
+cost_model: sol_roofline
+
+hardware:
+  - b200
+  - mi355x
+
+workload:
+  phase: decode
+  kv_len: [4096]
+  output_tokens: 1024
+  batch: [1, 8, 16, 32, 64, 128, 256, max]
+
+sweep:
+  gpus: [1, 2, 4, 8, 16]
+  strategies: [tp, dp_ep, tp_ep]
+  sla:
+    max_tpot_ms: 50.0

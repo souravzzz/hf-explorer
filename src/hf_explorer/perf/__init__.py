@@ -35,6 +35,15 @@ from .evaluator import (
     evaluate_model_ir,
     evaluate_program,
 )
+from .experiment import (
+    ExperimentOutputs,
+    ExperimentSpec,
+    ExperimentSweepSection,
+    ExperimentWorkload,
+    HardwareInlineOverride,
+    load_experiment,
+    run_experiment_on_ir,
+)
 from .fusion import apply_fusion
 from .hardware import HardwareSpec, list_hardware, load_hardware
 from .ir import (
@@ -60,6 +69,14 @@ from .parallel import (
     ParallelismCompiler,
     StrategyRuleCompiler,
 )
+from .pareto import (
+    PrunedCell,
+    SlaFilter,
+    SweepPoint,
+    mark_pareto_frontier,
+    points_to_csv,
+)
+from .sweep import StrategyFamily, SweepResult, SweepSpec, run_sweep
 
 __all__ = [
     "AlphaBetaCommPricer",
@@ -73,25 +90,36 @@ __all__ = [
     "EvalResult",
     "ExecOp",
     "ExecutionProgram",
+    "ExperimentOutputs",
+    "ExperimentSpec",
+    "ExperimentSweepSection",
+    "ExperimentWorkload",
     "FusionDelta",
     "FusionRecord",
     "FusionRuleSpec",
+    "HardwareInlineOverride",
     "HardwareSpec",
     "MemoryBreakdown",
     "OpCost",
     "OpCostModel",
     "ParallelConfig",
     "ParallelismCompiler",
+    "PrunedCell",
     "Refusal",
     "SerialStepScheduler",
     "ShardAssignment",
     "ShardingRuleSpec",
     "SimpleSolRoofline",
+    "SlaFilter",
     "StageBlock",
     "StageCost",
     "StepScheduler",
     "StepSummary",
+    "StrategyFamily",
     "StrategyRuleCompiler",
+    "SweepPoint",
+    "SweepResult",
+    "SweepSpec",
     "TensorDesc",
     "WeightRef",
     "WorkloadPoint",
@@ -107,7 +135,12 @@ __all__ = [
     "list_engines",
     "list_hardware",
     "load_engine_policy",
+    "load_experiment",
     "load_hardware",
+    "mark_pareto_frontier",
     "peak_dtype_key",
+    "points_to_csv",
     "resolve_cost_model",
+    "run_experiment_on_ir",
+    "run_sweep",
 ]
